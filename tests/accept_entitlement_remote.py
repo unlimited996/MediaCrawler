@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import sys
 import time
 import uuid
@@ -102,18 +103,19 @@ def main() -> int:
           m.get("points") == 30 and m.get("coins") == 6,
           f"真值 {m.get('points')}/{m.get('coins')}")
 
-    # 批次 2：签名冒烟（灰度期不强拒）
+    # 批次 2：签名冒烟（批次 4 起 gradual_auth 真实验签：
+    # 签名串用完整路径 /library/api/... + 真实请求 body 的 sha256）
     ts = str(int(time.time()))
     nonce = uuid.uuid4().hex
-    raw = f"POST\n/meal-log\n{hashlib.sha256(b'').hexdigest()}\n{nonce}\n{ts}"
+    sig_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    body_hash = hashlib.sha256(sig_body).hexdigest()
+    raw = f"POST\n/library/api/meal-log\n{body_hash}\n{nonce}\n{ts}"
     sig = hmac.new(bytes.fromhex(secret), raw.encode(), hashlib.sha256).hexdigest()
-    r = req("POST", f"{BASE}/meal-log",
-            json={"deviceId": claimed_id, "eatenOn": time.strftime("%Y-%m-%d"),
-                  "meal": "snack", "note": "sig smoke",
-                  "clientLogId": uuid.uuid4().hex},
+    r = req("POST", f"{BASE}/meal-log", content=sig_body,
             headers={"X-Device-Id": claimed_id, "X-Timestamp": ts,
-                     "X-Nonce": nonce, "X-Signature": sig})
-    check("签名冒烟: 带签名头灰度期 200", r.status_code == 200, f"http={r.status_code}")
+                     "X-Nonce": nonce, "X-Signature": sig,
+                     "Content-Type": "application/json"})
+    check("签名冒烟: 合法签名请求 200", r.status_code == 200, f"http={r.status_code}")
 
     # 批次 4：管理封口
     r = req("PUT", f"{BASE}/app-config/ent-accept-probe",
