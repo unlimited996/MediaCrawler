@@ -281,6 +281,14 @@ async def build_crawler_env(task: Dict[str, Any]) -> Dict[str, str]:
         print(f"[build_crawler_env] 刷新运行时配置失败，沿用缓存: {e}")
     env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
+    # ---- 跨进程追踪上下文 ----
+    # 抓取跑在子进程里，请求级 trace 必须带上本轮 run_id/task_id 才能与
+    # scheduled_task_run 对齐；platform/source 让每行都能自解释。
+    env["MC_RUN_ID"] = str(task.get("run_id") or "")
+    env["MC_TASK_ID"] = str(task.get("task_id") or "")
+    env["MC_PLATFORM"] = str(task.get("platform") or "")
+    env["MC_TRIGGER"] = str(task.get("trigger_type") or "scheduled")
+    env["MC_TRACE_PROC"] = "child"
     env["MAX_CONCURRENCY_NUM"] = str(int(task.get("max_concurrency") or 1))
     env["CRAWLER_MAX_SLEEP_SEC"] = str(float(task.get("rate_interval_sec") or 3))
     # 视频转储默认关闭：存量任务 options_json 没有这个键，一律不注入开启值。

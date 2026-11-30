@@ -141,6 +141,19 @@ async def main() -> None:
     except Exception as e:
         print(f"[Main] 运行时配置加载失败，使用默认常量：{e}")
 
+    # 结构化追踪起点：声明本轮抓什么平台/类型/登录方式、数据落到哪。
+    # 每次抓取（定时或手动）都会调用，便于事后按 run/目标检索。
+    try:
+        from tools import crawl_trace
+
+        crawl_trace.session_start(
+            platform=str(getattr(config.PLATFORM, "value", config.PLATFORM) or ""),
+            crawler_type=str(getattr(config, "CRAWLER_TYPE", "") or ""),
+            login_type=str(getattr(config, "LOGIN_TYPE", "") or ""),
+        )
+    except Exception as e:
+        print(f"[Main] 抓取追踪初始化失败（不影响抓取）：{e}")
+
     crawler = CrawlerFactory.create_crawler(platform=config.PLATFORM)
     await crawler.start()
 

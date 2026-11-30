@@ -5,6 +5,49 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-11-30] 新增：抓取行为结构化追踪（run 级 + 请求级）
+
+背景：排查「抓一半没了 / 被 461 拦了 / 某篇一直失败」时，只有
+`scheduler_live.jsonl` 的自由文本和 `scheduled_task_run.log_json` 的最后 200 行，
+回答不了「这轮打了哪些接口、每发多久、重试几次、谁返回的 461」。
+
+审计结果：run 级记录本来就有（`scheduled_task_run` 的起止/耗时/新增/错误 +
+`[MC_RUN_BEGIN]` 标记），**缺的是请求级与数据源级**，且日志是纯文本不可检索。
+
+改动：
+- 新增 `tools/crawl_trace.py`：一行一个 JSON 落到 `logs/trace/crawl-YYYYMMDD.jsonl`
+  （20MB 滚动），kind 分为 `run_start / session_start / http / biz_error / risk /
+  client_summary / run_end`；字段含端点和参数（query 白名单）、HTTP 状态、耗时、
+  字节数、重试序号、风控信号、业务码、run_id/task_id。
+- `media_platform/xhs/client.py`：`request()` 用 `request_span` 包住真实 HTTP 调用
+  （异常/超时/取消也会留痕）；401/403/429 与 461/471 记 `risk`；HTTP 200 但
+  `code != 0` 记 `biz_error`（风控常以 200 返回业务码，只看 status 会漏）。
+- 其余六个平台同款接线（一平台一例测试）：B站（`code=-352/-412/-509` 记
+  `risk`）、抖音（`blocked`/空 body 记 `risk`）、快手（graphql errors 记
+  `biz_error`）、微博（432/418 记 `risk`）、知乎（403 记 `risk`）、贴吧
+  （同步 `requests` 走线程池，span 仍落在同一链路；403/429/`blocked` 记 `risk`）。
+- 运行链路：`main.py` 起进程时写 `session_start`（平台/类型/登录方式）；
+  `api/services/task_scheduler.py` 写 `run_start`（任务名/目标/存储方式/数据目录）
+  与 `run_end`（状态/耗时/新增/更新/跳过/尝试次数/错误）；
+  `build_crawler_env()` 把 `MC_RUN_ID` / `MC_TASK_ID` / `MC_PLATFORM` / `MC_TRIGGER`
+  注入子进程，父子的 trace 用 run_id 对齐；手动抓取也带 `MC_TRIGGER=manual`。
+- 脱敏：Cookie / `a1` / `x-s` / `x-t` / Authorization / 代理账号口令 / 手机号
+  一律替换或指纹化，URL 只保留 path 与白名单 query。
+- 追踪失败不影响抓取：所有写盘异常静默；`CRAWL_TRACE=0` 整体关闭。
+
+检索示例（服务器/容器内）：
+```
+jq -c 'select(.run_id==143)' logs/trace/crawl-20261130.jsonl        # 单轮全链路
+jq -r 'select(.kind=="http") | .status' logs/trace/... | sort | uniq -c
+jq -c 'select(.kind=="risk")' logs/trace/crawl-20261130.jsonl       # 全部风控命中
+jq -c 'select(.kind=="http" and .ok==false)' ...                    # 失败请求
+```
+
+测试：`tests/test_crawl_trace.py` 9 例（字段完整性、异常留痕、风控计数、
+summary 聚合、脱敏、禁用、写盘失败不抛）；`tests/test_platform_trace.py` 6 例
+（一平台一例：断言真实 `request()` 产生 `http` 记录，含重试序号 1..5 与风控标记）。
+与导出相关 13 例一起跑，28 例全绿。
+
 ## [2026-11-30] 修复：精简版 library 镜像下「导出所选 PDF」直接 503
 
 现象：拆分部署只关注 library（体积最小）时，`POST /library/api/export/stories`

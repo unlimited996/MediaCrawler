@@ -32,6 +32,7 @@ import config
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools import crawl_trace
 from tools.httpx_util import make_async_client
 
 if TYPE_CHECKING:
@@ -69,10 +70,17 @@ class KuaiShouClient(AbstractApiClient, ProxyRefreshMixin):
         # Check if proxy is expired before each request
         await self._refresh_proxy_if_expired()
 
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # 请求级追踪：端点/状态/耗时/重试序号，异常路径同样留痕
+        async with crawl_trace.request_span("ks", method, url,
+                                            proxy=crawl_trace.mask_proxy(self.proxy)) as span:
+            async with make_async_client(proxy=self.proxy) as client:
+                response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            span.set(status=response.status_code, size=len(response.content or b""))
         data: Dict = response.json()
         if data.get("errors"):
+            crawl_trace.event("biz_error", endpoint=crawl_trace.normalize_endpoint(url),
+                              code="graphql_errors",
+                              msg=crawl_trace.scrub_text(str(data.get("errors")), 160))
             raise DataFetchError(data.get("errors", "unkonw error"))
         else:
             return data.get("data", {})

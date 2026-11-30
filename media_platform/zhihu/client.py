@@ -35,6 +35,7 @@ from constant import zhihu as zhihu_constant
 from model.m_zhihu import ZhihuComment, ZhihuContent, ZhihuCreator
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools import crawl_trace
 from tools.crawler_util import safe_int
 
 if TYPE_CHECKING:
@@ -101,12 +102,19 @@ class ZhiHuClient(AbstractApiClient, ProxyRefreshMixin):
         # return response.text
         return_response = kwargs.pop('return_response', False)
 
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # 请求级追踪：端点/状态/耗时/重试序号，异常路径同样留痕
+        async with crawl_trace.request_span("zhihu", method, url,
+                                            proxy=crawl_trace.mask_proxy(self.proxy)) as span:
+            async with make_async_client(proxy=self.proxy) as client:
+                response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            span.set(status=response.status_code, size=len(response.content or b""))
 
         if response.status_code != 200:
             utils.logger.error(f"[ZhiHuClient.request] Requset Url: {url}, Request error: {response.text}")
             if response.status_code == 403:
+                # 知乎 403 基本等于风控拦截（伴随 x-zse 校验失败）
+                crawl_trace.risk_hit("http_block", endpoint=url,
+                                     status=response.status_code)
                 raise ForbiddenError(response.text)
             elif response.status_code == 404:  # Content without comments also returns 404
                 return {}
@@ -118,6 +126,11 @@ class ZhiHuClient(AbstractApiClient, ProxyRefreshMixin):
         try:
             data: Dict = response.json()
             if data.get("error"):
+                crawl_trace.event(
+                    "biz_error", endpoint=crawl_trace.normalize_endpoint(url),
+                    code=str((data.get("error") or {}).get("code", "")),
+                    msg=crawl_trace.scrub_text(
+                        (data.get("error") or {}).get("message", ""), 160))
                 utils.logger.error(f"[ZhiHuClient.request] Request error: {data}")
                 raise DataFetchError(data.get("error", {}).get("message"))
             return data

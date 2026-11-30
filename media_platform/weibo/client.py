@@ -38,6 +38,7 @@ from tenacity import retry, stop_after_attempt, wait_fixed
 import config
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools import crawl_trace
 
 if TYPE_CHECKING:
     from proxy.proxy_ip_pool import ProxyIpPool
@@ -74,8 +75,17 @@ class WeiboClient(ProxyRefreshMixin):
         await self._refresh_proxy_if_expired()
 
         enable_return_response = kwargs.pop("return_response", False)
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # 请求级追踪：端点/状态/耗时/重试序号，异常路径同样留痕
+        async with crawl_trace.request_span("wb", method, url,
+                                            proxy=crawl_trace.mask_proxy(self.proxy)) as span:
+            async with make_async_client(proxy=self.proxy) as client:
+                response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            span.set(status=response.status_code, size=len(response.content or b""))
+
+        if response.status_code != 200:
+            # 432/418 是微博的限流/风控响应，必须单独留痕（重试 5 次也救不回来）
+            crawl_trace.risk_hit("http_block", endpoint=url,
+                                 status=response.status_code)
 
         if enable_return_response:
             return response
@@ -93,9 +103,13 @@ class WeiboClient(ProxyRefreshMixin):
         ok_code = data.get("ok")
         if ok_code == 0:  # response error
             utils.logger.error(f"[WeiboClient.request] request {method}:{url} err, res:{data}")
+            crawl_trace.event("biz_error", endpoint=crawl_trace.normalize_endpoint(url),
+                              code="0", msg=crawl_trace.scrub_text(data.get("msg", ""), 160))
             raise DataFetchError(data.get("msg", "response error"))
         elif ok_code != 1:  # unknown error
             utils.logger.error(f"[WeiboClient.request] request {method}:{url} err, res:{data}")
+            crawl_trace.event("biz_error", endpoint=crawl_trace.normalize_endpoint(url),
+                              code=str(ok_code), msg=crawl_trace.scrub_text(data.get("msg", ""), 160))
             raise DataFetchError(data.get("msg", "unknown error"))
         else:  # response right
             return data.get("data", {})

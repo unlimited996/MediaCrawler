@@ -350,7 +350,13 @@ class CrawlerManager:
             # 手动「详情」抓取是用户明确指定要抓这几篇帖子，视频帖顺带把视频转储到
             # S3 才是符合直觉的行为：原来这里不注入开关，视频帖只会落文字+封面，
             # 详情页永远没有视频。列表/搜索/创作者模式按配置默认值走，避免批量拉片。
-            crawler_env = {**os.environ, "PYTHONUNBUFFERED": "1"}
+            crawler_env = {**os.environ, "PYTHONUNBUFFERED": "1",
+                           # 手动抓取没有 run 记录，但仍要能按平台/来源检索 trace
+                           "MC_PLATFORM": str(config.platform.value),
+                           "MC_TRIGGER": "manual",
+                           "MC_RUN_ID": "",
+                           "MC_TASK_ID": "",
+                           "MC_TRACE_PROC": "child"}
             try:
                 if str(getattr(config.crawler_type, "value", "")) == "detail":
                     crawler_env.setdefault("ENABLE_VIDEO_BACKUP", "1")
