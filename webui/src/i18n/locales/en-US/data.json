@@ -21,7 +21,8 @@
     "deleting": "DELETING...",
     "deleteConfirm": "Delete this data file? This cannot be undone",
     "deleteOk": "File deleted",
-    "deleteFailed": "Delete failed"
+    "deleteFailed": "Delete failed",
+    "exportUnavailable": "PDF rendering is not enabled in this deployment; use EXTRACT to download the raw JSON/CSV"
   },
   "preview": {
     "title": "Data Preview",
@@ -183,6 +184,11 @@
     "tagMatchAny": "Match any",
     "tagMatchAll": "Match all",
     "viewList": "List view",
-    "viewGrid": "Grid view"
+    "viewGrid": "Grid view",
+    "exportSelectedCsv": "Export selection as CSV (no browser required)",
+    "exportSelectedJson": "Export selection as JSON (keeps comment tree)",
+    "exportFallback": "PDF export unavailable, switched to CSV. Reason: {{reason}}",
+    "exportTableOk": "{{format}} generated, downloading",
+    "pdfUnavailableShort": "PDF unavailable"
   }
 }

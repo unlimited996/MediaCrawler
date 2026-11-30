@@ -18,7 +18,7 @@ import json
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 from PIL import Image
@@ -442,14 +442,31 @@ async def session_ctx(engine):
         await session.close()
 
 
-async def _print_pdf(doc_html: str, out_path: Path) -> None:
-    """把 HTML 用 Chromium 打印成 PDF。"""
+def pdf_engine_available() -> bool:
+    """本进程能否自己渲染 PDF（= 装了 Playwright）。
+
+    library 精简镜像只装 requirements-core.txt，没有 Playwright；此时应由
+    api.services.pdf_export 把渲染转给 crawler 服务，而不是直接报错。
+    这里只做能力探测，不启动浏览器。
+    """
+    try:
+        import playwright  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+async def render_html_to_pdf_bytes(doc_html: str) -> bytes:
+    """把 HTML 用 Chromium 打印成 PDF 字节流。
+
+    为什么返回 bytes 而不是写文件：library 精简镜像自己不渲染，而是把 HTML
+    发给 crawler 服务渲染后回传字节；两边共用同一段渲染代码，排版不会漂移。
+    """
     from playwright.async_api import async_playwright
 
     # 容器内以 root 跑 Chromium 必须关沙箱，复用与爬虫一致的处理方式
     from tools.crawler_util import chromium_launch_kwargs
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     async with async_playwright() as p:
         launch_kw = chromium_launch_kwargs(p.chromium)
         browser = await p.chromium.launch(**launch_kw)
@@ -457,8 +474,7 @@ async def _print_pdf(doc_html: str, out_path: Path) -> None:
             page = await browser.new_page()
             await page.set_content(doc_html, wait_until="load")
             await page.emulate_media(media="print")
-            await page.pdf(
-                path=str(out_path),
+            return await page.pdf(
                 format="A4",
                 print_background=True,
                 margin={"top": "12mm", "bottom": "14mm", "left": "12mm", "right": "12mm"},
@@ -467,132 +483,50 @@ async def _print_pdf(doc_html: str, out_path: Path) -> None:
             await browser.close()
 
 
-async def export_stories_pdf(story_ids: List[int], out_path: Path,
-                             embed_images: bool = True) -> Dict[str, Any]:
-    """按勾选的故事 ID 从 v2 库表导出 PDF（数据管理页用）。
+async def _print_pdf(doc_html: str, out_path: Path) -> None:
+    """把 HTML 用 Chromium 打印成 PDF 并落盘。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(await render_html_to_pdf_bytes(doc_html))
 
-    与 export_pdf（按数据文件导出）的区别：这里导出的是**用户勾选的条目**，
-    内容来自统一模型，天然带章节、标签、评论树与媒体附件。
+
+async def _collect_images(records: List[Dict[str, Any]],
+                          embed_images: bool) -> Dict[str, str]:
+    """挑出要内嵌的图片并下载成 data URI。
+
+    预算控制：整份 PDF 共 MAX_IMAGES 张，单条内容最多 PER_RECORD_IMAGES 张。
+    不做预算控制的话，Chromium 会在渲染时把外链原图全部下载进 PDF，体积会失控。
+    作者头像优先入列（体积小、信息密度高）。
     """
-    from sqlalchemy import select
-    from sqlalchemy.ext.asyncio import AsyncSession
+    if not embed_images:
+        return {}
 
-    from config.db_config import resolve_config_db_type
-    from database.db_session import get_async_engine
-    from database.models_v2 import (
-        Author, Comment, MediaAttachment, SourceSite, Story, StoryChapter, StoryTag, Tag,
-    )
+    urls: List[str] = []
+    for r in records:
+        av = r.get("author_avatar")
+        if av and len(urls) < MAX_IMAGES:
+            urls.append(av)
+        for u in (r.get("images") or [])[:PER_RECORD_IMAGES]:
+            if len(urls) >= MAX_IMAGES:
+                break
+            urls.append(u)
+        if len(urls) >= MAX_IMAGES:
+            break
+    if not urls:
+        return {}
+    return await fetch_images_as_data_uri(urls)
 
-    if not story_ids:
-        raise ValueError("没有勾选任何数据")
 
-    engine = get_async_engine(resolve_config_db_type())
-    if engine is None:
-        raise RuntimeError("配置库不可用")
+async def build_stories_document(story_ids: List[int],
+                                 embed_images: bool = True) -> Tuple[str, int, int]:
+    """构建勾选条目的 HTML 文档（不含渲染），返回 (html, 故事数, 内嵌图片数)。
 
-    records: List[Dict[str, Any]] = []
-    titles: List[str] = []
+    拆出这一层是为了让「没有浏览器内核」的 library 也能完成排版，
+    再把 HTML 交给 crawler 服务渲染（见 api/services/pdf_export.py）。
+    """
+    from .story_records import collect_story_records
 
-    async with session_ctx(engine) as session:
-        for story_id in story_ids:
-            story = (await session.execute(
-                select(Story).where(Story.id == story_id))).scalar_one_or_none()
-            if not story:
-                continue
-
-            chapters = (await session.execute(
-                select(StoryChapter).where(StoryChapter.story_id == story_id)
-                .order_by(StoryChapter.seq_no))).scalars().all()
-            comments = (await session.execute(
-                select(Comment).where(Comment.story_id == story_id)
-                .order_by(Comment.depth, Comment.like_count.desc()))).scalars().all()
-            tags = (await session.execute(
-                select(Tag.name).join(StoryTag, StoryTag.tag_id == Tag.id)
-                .where(StoryTag.story_id == story_id))).scalars().all()
-
-            author_name = None
-            author_avatar = None
-            if story.author_id:
-                author_name = (await session.execute(
-                    select(Author.nickname).where(Author.id == story.author_id))).scalar()
-                author_avatar = (await session.execute(
-                    select(Author.avatar_url).where(Author.id == story.author_id))).scalar()
-
-            platform_code = ""
-            if story.primary_site_id:
-                platform_code = (await session.execute(
-                    select(SourceSite.code).where(SourceSite.id == story.primary_site_id))).scalar() or ""
-
-            media_urls: List[str] = []
-            if chapters:
-                media = (await session.execute(
-                    select(MediaAttachment).where(
-                        MediaAttachment.target_type == "chapter",
-                        MediaAttachment.target_id.in_([c.id for c in chapters]),
-                    ).order_by(MediaAttachment.sort_order))).scalars().all()
-                media_urls = [m.source_url for m in media]
-
-            main = chapters[0] if chapters else None
-            titles.append(story.title)
-            records.append({
-                "kind": "content",
-                "platform": platform_code,
-                "title": story.title,
-                "body": (main.content_text if main else None) or story.summary or "",
-                "author": author_name or "匿名",
-                "author_avatar": author_avatar or "",
-                # 必须走 _fmt_time：库里是毫秒时间戳，直接渲染会输出一串数字
-                "time": _fmt_time(story.first_publish_ts or (main.publish_ts if main else None)),
-                "liked": story.like_count,
-                "comment": story.comment_count,
-                "collected": main.collect_count if main else None,
-                "shared": main.share_count if main else None,
-                "tags": list(tags),
-                "images": media_urls,
-                "url": main.source_url if main else None,
-            })
-
-            author_ids = {c.author_id for c in comments if c.author_id}
-            names: Dict[int, str] = {}
-            avatars: Dict[int, str] = {}
-            if author_ids:
-                rows = (await session.execute(
-                    select(Author.id, Author.nickname, Author.avatar_url)
-                    .where(Author.id.in_(author_ids)))).all()
-                names = {r[0]: r[1] for r in rows}
-                avatars = {r[0]: r[2] for r in rows if r[2]}
-
-            for c in comments:
-                records.append({
-                    "kind": "comment",
-                    "platform": platform_code,
-                    "id": str(c.id),
-                    "author": names.get(c.author_id) or "匿名",
-                    "author_avatar": avatars.get(c.author_id) or "",
-                    "text": c.content_text,
-                    "time": _fmt_time(c.publish_ts),
-                    "like": c.like_count,
-                    "is_sub": bool(c.parent_id),
-                    "root_id": str(c.root_id) if c.root_id else "",
-                })
-
-    if not records:
-        raise ValueError("勾选的数据不存在或已删除")
-
-    image_map: Dict[str, str] = {}
-    if embed_images:
-        urls: List[str] = []
-        for r in records:
-            # 作者头像优先入列（体积小、信息密度高）
-            av = r.get("author_avatar")
-            if av and len(urls) < MAX_IMAGES:
-                urls.append(av)
-            for u in (r.get("images") or [])[:PER_RECORD_IMAGES]:
-                if len(urls) >= MAX_IMAGES:
-                    break
-                urls.append(u)
-        if urls:
-            image_map = await fetch_images_as_data_uri(urls)
+    records, titles = await collect_story_records(story_ids)
+    image_map = await _collect_images(records, embed_images)
 
     doc_html = render_html(
         records,
@@ -605,24 +539,34 @@ async def export_stories_pdf(story_ids: List[int], out_path: Path,
         image_map=image_map,
         allow_remote_images=not embed_images,
     )
+    return doc_html, len(titles), sum(1 for v in image_map.values() if v)
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+async def export_stories_pdf(story_ids: List[int], out_path: Path,
+                             embed_images: bool = True) -> Dict[str, Any]:
+    """按勾选的故事 ID 从 v2 库表导出 PDF（数据管理页用）。
+
+    与 export_pdf（按数据文件导出）的区别：这里导出的是**用户勾选的条目**，
+    内容来自统一模型，天然带章节、标签、评论树与媒体附件。
+    """
+    doc_html, record_count, image_count = await build_stories_document(
+        story_ids, embed_images)
+
     await _print_pdf(doc_html, out_path)
 
     return {
         "file": str(out_path),
         "name": out_path.name,
-        "record_count": len(titles),
-        "image_count": sum(1 for v in image_map.values() if v),
+        "record_count": record_count,
+        "image_count": image_count,
         "size": out_path.stat().st_size if out_path.exists() else 0,
     }
 
 
-async def export_pdf(file_path: Path, out_path: Path, limit: int = MAX_RECORDS,
-                     platform: str = "", embed_images: bool = True) -> Dict[str, Any]:
-    """把数据文件渲染成 PDF，返回导出结果信息。"""
-    from playwright.async_api import async_playwright
-
+async def build_file_document(file_path: Path, limit: int = MAX_RECORDS,
+                              platform: str = "",
+                              embed_images: bool = True) -> Tuple[str, int, int]:
+    """把数据文件排版成 HTML（不含渲染），返回 (html, 记录数, 内嵌图片数)。"""
     records_raw = load_records(file_path, limit=limit)
     if not records_raw:
         raise ValueError("数据文件为空，无可导出内容")
@@ -637,25 +581,7 @@ async def export_pdf(file_path: Path, out_path: Path, limit: int = MAX_RECORDS,
     platform = platform or ""
 
     records = dedupe_records([normalize(r, platform) for r in records_raw])
-
-    # 图片预算：整份 PDF 共 MAX_IMAGES 张，单条内容最多 PER_RECORD_IMAGES 张。
-    # 不做预算控制的话，Chromium 会在渲染时把外链原图全部下载进 PDF，体积会失控。
-    image_map: Dict[str, str] = {}
-    if embed_images:
-        urls: List[str] = []
-        for r in records:
-            # 作者头像优先入列（体积小、信息密度高）
-            av = r.get("author_avatar")
-            if av and len(urls) < MAX_IMAGES:
-                urls.append(av)
-            for u in (r.get("images") or [])[:PER_RECORD_IMAGES]:
-                if len(urls) >= MAX_IMAGES:
-                    break
-                urls.append(u)
-            if len(urls) >= MAX_IMAGES:
-                break
-        if urls:
-            image_map = await fetch_images_as_data_uri(urls)
+    image_map = await _collect_images(records, embed_images)
 
     doc_html = render_html(
         records,
@@ -667,13 +593,21 @@ async def export_pdf(file_path: Path, out_path: Path, limit: int = MAX_RECORDS,
         image_map=image_map,
         allow_remote_images=not embed_images,
     )
+    return doc_html, len(records), sum(1 for v in image_map.values() if v)
+
+
+async def export_pdf(file_path: Path, out_path: Path, limit: int = MAX_RECORDS,
+                     platform: str = "", embed_images: bool = True) -> Dict[str, Any]:
+    """把数据文件渲染成 PDF，返回导出结果信息。"""
+    doc_html, record_count, image_count = await build_file_document(
+        file_path, limit=limit, platform=platform, embed_images=embed_images)
 
     await _print_pdf(doc_html, out_path)
 
     return {
         "file": str(out_path),
         "name": out_path.name,
-        "record_count": len(records),
-        "image_count": sum(1 for v in image_map.values() if v),
+        "record_count": record_count,
+        "image_count": image_count,
         "size": out_path.stat().st_size if out_path.exists() else 0,
     }

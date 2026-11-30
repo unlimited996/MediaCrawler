@@ -5,6 +5,35 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-11-30] 修复：精简版 library 镜像下「导出所选 PDF」直接 503
+
+现象：拆分部署只关注 library（体积最小）时，`POST /library/api/export/stories`
+和 `/export/pdf` 返回 503「当前部署是精简版 library 服务（不装浏览器内核）」，
+用户只能放弃 PDF。
+
+原因：PDF 依赖 Playwright，而 library 刻意不装（省 ~700MB）；渲染能力
+被硬编码成「本进程有没有 Playwright」，没有利用已经部署的 crawler 服务。
+
+改动：
+- 新增 `api/services/pdf_export.py`：`PDF_EXPORT_BACKEND=auto|local|remote|off`
+  三档决策 —— 本进程有浏览器就本地渲染，否则委托 crawler
+  （Nacos 发现 / `CRAWLER_BASE_URL` 静态兜底），都没有才 503 并给出可执行指引。
+- 新增 crawler 侧内部接口 `POST /crawler/api/internal/export/{print,stories}`
+  （`api/routers/pdf_render.py`），只负责「打印」；排版仍由 library 完成，
+  两边共用 `exporters/pdf_exporter.render_html_to_pdf_bytes`，样式不会漂移。
+- 新增 `POST /library/api/export/stories/table`（`format=csv|json`）：
+  纯 Python 导出，任何镜像可用（CSV 带 BOM、JSON 保留评论树），作为降级出口。
+- `GET /library/api/export/capabilities` 返回 `pdf.available / pdf.backend /
+  message`，前端据此置灰按钮、显示原因；勾选导出失败（503）时自动改用 CSV
+  并说明原因（数据管理页 / 访客页 / 数据文件卡片三处）。
+- 抽出 `exporters/story_records.py`（PDF 与 CSV/JSON 共用同一份查询），
+  `exporters/table_exporter.py` 负责表格导出。
+- 部署：拆分 compose / 群晖 compose / `.env.example` 增加
+  `PDF_EXPORT_BACKEND`、`PDF_EXPORT_REMOTE_TIMEOUT`。
+
+本地验证：`tests/test_export_pdf_backend.py` 13 例全绿；另用假 crawler
+服务跑通「library 排版 → 远端打印 → 下载」链路与 503 降级文案。
+
 ## [2026-11-16] 修复：图标库 .bin 备份提示失败（状态与 S3 事实不一致）
 
 现象：表情包库里 `.bin` 备份仍提示失败，但 S3 里对象其实已经存在。

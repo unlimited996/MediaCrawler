@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { FolderOpen, RefreshCw, Search, HardDrive, FileStack, Database as DatabaseIcon } from 'lucide-react'
-import { dataApi } from '@/lib/api'
+import { dataApi, exportApi } from '@/lib/api'
 import { FileCard } from './FileCard'
 import { Button } from '@/components/ui/button'
 import { formatFileSize } from '@/lib/utils'
@@ -70,6 +70,15 @@ export function DataExplorer() {
   })
 
   const files = data || []
+
+  // PDF 导出能力：精简版 library 镜像依靠 crawler 渲染；连不到时置灰按钮并说明
+  const { data: caps } = useQuery({
+    queryKey: ['exportCapabilities'],
+    queryFn: async () => (await exportApi.capabilities()).data,
+    staleTime: 30_000,
+  })
+  const pdfAvailable = caps?.pdf.available ?? true
+  const pdfHint = caps?.pdf.message || t('file.exportUnavailable')
 
   // 汇总统计
   const summary = useMemo(() => {
@@ -211,7 +220,13 @@ export function DataExplorer() {
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
             {displayFiles.map((file) => (
-              <FileCard key={file.path} file={file} onDeleted={() => refetch()} />
+              <FileCard
+                key={file.path}
+                file={file}
+                onDeleted={() => refetch()}
+                pdfAvailable={pdfAvailable}
+                pdfHint={pdfHint}
+              />
             ))}
           </div>
         </div>

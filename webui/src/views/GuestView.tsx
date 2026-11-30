@@ -77,11 +77,12 @@ export function GuestView({
   const [exporting, setExporting] = useState(false)
   const handleExport = async () => {
     setExporting(true)
+    let ids: number[] = []
     try {
       const { data } = await storyApi.list({
         platform, keyword, sort, page: 1, page_size: EXPORT_LIMIT, ...tsRange,
       })
-      const ids = (data.items || []).map((i) => i.id)
+      ids = (data.items || []).map((i) => i.id)
       if (!ids.length) {
         toast.info('当前筛选没有可导出的内容')
         return
@@ -94,7 +95,20 @@ export function GuestView({
       )
       window.open(res.data.download_url, '_blank')
     } catch (e: any) {
-      toast.error(`导出失败：${e?.response?.data?.detail || e?.message || ''}`)
+      const detail = e?.response?.data?.detail || e?.message || ''
+      // 503 = 当前部署没有 PDF 渲染后端（精简版 library 且连不到 crawler）。
+      // 访客模式的诉求是「把数据带走」，所以直接降级成 CSV，并把原因一并说明。
+      if (e?.response?.status === 503 && ids.length) {
+        try {
+          const res = await storyApi.exportSelectedTable(ids.slice(0, EXPORT_LIMIT), 'csv')
+          toast.warning(`PDF 导出不可用（${detail}），已改为 CSV 导出：${res.data.record_count} 条`)
+          window.open(res.data.download_url, '_blank')
+        } catch (fallbackErr: any) {
+          toast.error(`导出失败：${fallbackErr?.response?.data?.detail || fallbackErr?.message || ''}`)
+        }
+        return
+      }
+      toast.error(`导出失败：${detail}`)
     } finally {
       setExporting(false)
     }

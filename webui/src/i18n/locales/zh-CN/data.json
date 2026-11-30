@@ -21,7 +21,8 @@
     "deleting": "删除中…",
     "deleteConfirm": "确定删除该数据文件？删除后不可恢复",
     "deleteOk": "文件已删除",
-    "deleteFailed": "删除失败"
+    "deleteFailed": "删除失败",
+    "exportUnavailable": "当前部署未启用 PDF 渲染，可用「提取」下载原始 JSON/CSV"
   },
   "preview": {
     "title": "数据预览",
@@ -183,6 +184,11 @@
     "tagMatchAny": "任一标签",
     "tagMatchAll": "同时满足",
     "viewList": "列表视图",
-    "viewGrid": "网格视图"
+    "viewGrid": "网格视图",
+    "exportSelectedCsv": "导出所选为 CSV（不依赖浏览器，任何镜像可用）",
+    "exportSelectedJson": "导出所选为 JSON（保留评论树）",
+    "exportFallback": "PDF 导出不可用，已自动改为 CSV 导出。原因：{{reason}}",
+    "exportTableOk": "已生成 {{format}}，开始下载",
+    "pdfUnavailableShort": "PDF 不可用"
   }
 }

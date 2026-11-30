@@ -95,6 +95,11 @@ services:
       GATEWAY_ENABLED: "1"
       # 容器内直连 crawler 服务的兜底地址（Nacos 正常时优先用 Nacos 发现）
       CRAWLER_BASE_URL: http://crawler:8001
+      # PDF 导出后端：auto=本进程有 Playwright 就本地渲染，否则委托 crawler。
+      # library 镜像不含浏览器，所以这里的 auto 实际等于「远程渲染」；
+      # 设 off 则只保留 CSV/JSON 导出（前端会隐藏/置灰 PDF 按钮）。
+      PDF_EXPORT_BACKEND: ${PDF_EXPORT_BACKEND:-auto}
+      PDF_EXPORT_REMOTE_TIMEOUT: ${PDF_EXPORT_REMOTE_TIMEOUT:-240}
       # 硬件转码开关：auto=探测到 /dev/dri 就用 VAAPI，none=强制软编码。
       # 代码自动探测，主机没有核显/没挂设备时会静默回退 libx264。
       VIDEO_HWACCEL: ${VIDEO_HWACCEL:-auto}

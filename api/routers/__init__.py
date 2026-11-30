@@ -32,6 +32,8 @@ _ROUTER_EXPORTS = {
     "data_router": ("data", "router"),
     "websocket_router": ("websocket", "router"),
     "export_router": ("export", "router"),
+    # PDF 渲染内部接口（只有 crawler / all 这类含 Playwright 的镜像才挂）
+    "pdf_render_router": ("pdf_render", "router"),
     "config_router": ("config_admin", "router"),
     "story_router": ("story", "router"),
     "discover_router": ("discover", "router"),

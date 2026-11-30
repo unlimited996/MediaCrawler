@@ -201,9 +201,35 @@ export interface ExportPdfResult {
   download_url: string
 }
 
+/** 当前部署能导出什么：PDF 由谁渲染、不可用时该怎么改 */
+export interface ExportCapabilities {
+  role: string
+  mode: string
+  pdf: {
+    available: boolean
+    backend: 'local' | 'remote' | 'none'
+    render_service: string | null
+    message: string
+  }
+  formats: string[]
+  fallback_formats: string[]
+}
+
+export interface ExportTableResult {
+  success: boolean
+  name: string
+  format: 'csv' | 'json'
+  size: number
+  record_count: number
+  comment_count: number
+  download_url: string
+}
+
 export const exportApi = {
   exportPdf: (payload: { file_path: string; limit?: number; embed_images?: boolean }) =>
     api.post<ExportPdfResult>('/export/pdf', payload),
+  /** 能力探测：PDF 是否可用、由本地还是 crawler 渲染、失败原因 */
+  capabilities: () => api.get<ExportCapabilities>('/export/capabilities'),
   getDownloadUrl: (name: string) => `/library/api/export/download/${name}`,
 }
 
@@ -397,6 +423,9 @@ export const storyApi = {
   exportSelected: (ids: number[], embed_images = true) =>
     api.post<{ success: boolean; name: string; size: number; record_count: number; download_url: string }>(
       '/export/stories', { ids, embed_images }),
+  /** 按勾选的 ID 导出 CSV / JSON（不依赖浏览器，PDF 不可用时的兜底） */
+  exportSelectedTable: (ids: number[], format: 'csv' | 'json' = 'csv') =>
+    api.post<ExportTableResult>('/export/stories/table', { ids, format }),
 }
 
 export const accountsApi = {

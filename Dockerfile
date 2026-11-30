@@ -128,6 +128,10 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
 
 # -----------------------------------------------------------------------------
 # Stage 3：library 的 Python 依赖（内容库 + 网关 + 前端）
+#
+# 注意：library 不装 Playwright，但 PDF 导出仍然可用 —— 渲染会委托给
+# crawler 服务（见 api/services/pdf_export.py，接口 /crawler/api/internal/export/*）。
+# 因此这张镜像只在「连不到 crawler」时才降级为 CSV/JSON 导出。
 # -----------------------------------------------------------------------------
 FROM base-runtime AS runtime
 
@@ -322,6 +326,10 @@ CMD ["uvicorn", "api.crawler_app:app", "--host", "0.0.0.0", "--port", "8001", \
 #
 #   对外路径 /library/api/**；同时把 /crawler/** 按服务名转发给 crawler 服务。
 #   这是**对外唯一入口**（浏览器只访问它），也是体积最小的镜像。
+#
+#   PDF 导出不在这张镜像里渲染：/library/api/export/pdf 会把排版好的 HTML
+#   （或勾选的 story ID）转给 crawler 侧的 /crawler/api/internal/export/*。
+#   所以「library + crawler」是完整功能组合；只有 library 时导出会自动降级到 CSV/JSON。
 # -----------------------------------------------------------------------------
 FROM app-library AS library
 

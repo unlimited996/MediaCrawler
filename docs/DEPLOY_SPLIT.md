@@ -315,9 +315,27 @@ base-runtime    python:3.11-slim + bash/curl/tzdata/libglib2.0-0
   `import *` 的副作用才能跑通，`from tools.utils import utils` 是笔误，已改成
   `from tools import utils`）。
 
-**功能影响**：`library` 镜像没有浏览器，`POST /library/api/export/pdf`
-（和 `/export/stories`）会返回 **503 + 明确提示**，而不是之前的 500。
-需要 PDF 就用 `crawler` / `all` 镜像，或改用 CSV/JSON 导出。
+**功能影响**：`library` 镜像没有浏览器，但 PDF 导出**不再是死路**。
+`POST /library/api/export/pdf`（和 `/export/stories`）会按 `PDF_EXPORT_BACKEND`
+（默认 `auto`）自动选后端：
+
+| 场景 | PDF 由谁渲染 | 结果 |
+| --- | --- | --- |
+| `library` + `crawler`（推荐拆分部署） | 自动委托 `crawler`（含 Playwright） | 正常导出，排版与 `all` 完全一致 |
+| 只有 `library`（未启 crawler / Nacos 未发现） | 无 | 返回 **503 + 可执行指引**，前端可一键改用 CSV / JSON |
+| `crawler` / `all` 镜像 | 本进程 | 正常导出 |
+
+配套能力：
+
+- `GET /library/api/export/capabilities`：返回 `pdf.available` / `pdf.backend`
+  （`local` / `remote` / `none`）、不可用原因、可降级格式，前端据此置灰按钮并提示。
+- `POST /library/api/export/stories/table`（`format=csv|json`）：**不依赖浏览器**，
+  任何镜像都能导出勾选条目（CSV 带 BOM，Excel 直接打开不乱码；JSON 保留评论树）。
+- 相关环境变量：`PDF_EXPORT_BACKEND=auto|local|remote|off`、
+  `PDF_EXPORT_REMOTE_TIMEOUT`（远程渲染超时，默认 240s）。
+  `library` 若通过 static 地址连 crawler，确保 `CRAWLER_BASE_URL` 指向 crawler 容器
+  （拆分 compose 已默认 `http://crawler:8001`）。
+
 Excel 预览原来是 `pandas`，已改用 `openpyxl` 重写（省 150MB），
 `.xlsx/.xlsm` 行为一致，仅旧版 `.xls` 不再支持（提示另存为 .xlsx）。
 
