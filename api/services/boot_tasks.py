@@ -206,6 +206,52 @@ def start_s3_backup() -> None:
         _log("s3-backup", f"启动失败（不影响 API）：{e}")
 
 
+def start_t66y_boot() -> None:
+    """草榴社區：建表幂等（t66y_* 系列表）+ 列类型迁移 + 打印库内统计。"""
+    try:
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        from config.db_config import resolve_config_db_type
+        from database.db_session import create_tables, get_async_engine
+
+        # 存量表可能还是旧列类型（如 t66y_comment.pid 是 BIGINT，
+        # 但主楼锚点是 "tpc"），需要迁移成字符串列。
+        # 迁移是同步 IO（SQLite 重建表），放在协程外执行，避免阻塞事件循环。
+        try:
+            from tools.t66y_migrate import migrate
+
+            changed = migrate()
+            if changed:
+                _log("t66y", f"表结构迁移完成（{changed} 处）")
+        except Exception as e:
+            _log("t66y", f"表结构迁移失败（不影响抓取）：{e}")
+
+        async def _bg():
+            db_type = resolve_config_db_type()
+            await create_tables(db_type)
+            engine = get_async_engine(db_type)
+            if engine is None:
+                _log("t66y", "非数据库存储，草榴数据接口不可用")
+                return
+            try:
+                from sqlalchemy import func, select
+
+                from database.models_t66y import T66yBoard, T66yThread
+
+                async with AsyncSession(engine, expire_on_commit=False) as s:
+                    boards = (await s.execute(select(func.count(T66yBoard.id)))).scalar_one()
+                    threads = (await s.execute(select(func.count(T66yThread.id)))).scalar_one()
+                _log("t66y", f"表就绪：板块 {boards} 个 / 帖子 {threads} 条")
+            except Exception as e:
+                _log("t66y", f"初始化失败（不影响其它 API）：{e}")
+            finally:
+                await engine.dispose()
+
+        asyncio.create_task(_bg())
+    except Exception as e:
+        _log("t66y", f"启动任务创建失败（不影响 API）：{e}")
+
+
 def start_recipe_boot() -> None:
     """菜谱域：建表幂等 + 打印库内统计。"""
     try:

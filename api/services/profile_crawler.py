@@ -222,7 +222,7 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 
 def build_crawler_command(task: Dict[str, Any]) -> List[str]:
-    """按任务配置构造 main.py 命令行。
+    """按任务配置构造抓取命令行。
 
     与 api/services/crawler_manager.py::_build_command 保持一致的参数风格，
     但这里允许任务级覆盖（并发 / 限流 / 帖子数上限）。
@@ -231,11 +231,20 @@ def build_crawler_command(task: Dict[str, Any]) -> List[str]:
       profile（关注的用户）  → --type creator  --creator_id {主页}
       note（关注的帖子）    → --type detail   --specified_id {帖子}
       account（登录用户）   → --type account  --account_id {账号池 ID}
+
+    草榴社區（t66y）比较特殊：它不走 main.py 的平台爬虫框架，而是
+    独立的 CDP 浏览器抓取链路（media_platform/t66y/cdp_crawler.py），
+    入口是 `python -m tools.t66y_cdp_cli`。task_type=board 时：
+      target = 逗号分隔的板块 fid 列表（如 "2,15,4,5"）
     """
     platform = task["platform"]
     task_type = task["task_type"]
     opts = task.get("options") or {}
     target = task["target"]
+
+    # 草榴社區：独立的 CDP 抓取链路，命令形态完全不同
+    if platform == "t66y" or task_type == "board":
+        return _build_t66y_command(task)
 
     type_map = {"profile": "creator", "note": "detail", "account": "account"}
     cmd = [sys.executable, "main.py",
@@ -263,6 +272,34 @@ def build_crawler_command(task: Dict[str, Any]) -> List[str]:
     return cmd
 
 
+def _build_t66y_command(task: Dict[str, Any]) -> List[str]:
+    """构造草榴社區 CDP 抓取命令。
+
+    解释器要用「能 import 项目依赖的那个」（API 进程本身可能不是项目
+    venv 起的，sys.executable 指向的解释器没有 httpx/sqlalchemy/playwright，
+    子进程会秒退）—— 复用 api/routers/_python_exec.py 的解析逻辑。
+    """
+    from api.routers._python_exec import python_exe
+
+    opts = task.get("options") or {}
+    target = str(task.get("target") or "").strip()
+
+    cmd = [python_exe(), "-u", "-m", "tools.t66y_cdp_cli"]
+    if target:
+        cmd.extend(["--boards", target])
+    if opts.get("max_categories"):
+        cmd.extend(["--max-categories", str(opts["max_categories"])])
+    if opts.get("max_items"):
+        cmd.extend(["--max-items", str(opts["max_items"])])
+    if opts.get("max_board_pages"):
+        cmd.extend(["--max-board-pages", str(opts["max_board_pages"])])
+    if opts.get("list_only"):
+        cmd.append("--list-only")
+    if opts.get("export"):
+        cmd.extend(["--export", str(opts["export"])])
+    return cmd
+
+
 async def build_crawler_env(task: Dict[str, Any]) -> Dict[str, str]:
     """任务级执行参数通过环境变量注入爬虫（base_config 已支持 _env_int）。
 
@@ -279,7 +316,15 @@ async def build_crawler_env(task: Dict[str, Any]) -> Dict[str, str]:
         await runtime_config.refresh()
     except Exception as e:
         print(f"[build_crawler_env] 刷新运行时配置失败，沿用缓存: {e}")
-    env = dict(os.environ)
+    # 子进程环境：剔除不属于本项目的 PYTHONPATH 条目。
+    # 有些运行环境（IDE / 工具链 / 沙箱 shim）会往 PYTHONPATH 塞自己的目录，
+    # 子进程继承后 import 被劫持 —— 表现是子进程秒退且日志为空。
+    try:
+        from api.routers._python_exec import child_env
+
+        env = child_env()
+    except Exception:
+        env = dict(os.environ)
     env["PYTHONUNBUFFERED"] = "1"
     # ---- 跨进程追踪上下文 ----
     # 抓取跑在子进程里，请求级 trace 必须带上本轮 run_id/task_id 才能与

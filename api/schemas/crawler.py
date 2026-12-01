@@ -33,6 +33,8 @@ class PlatformEnum(str, Enum):
     WEIBO = "wb"
     TIEBA = "tieba"
     ZHIHU = "zhihu"
+    #: 草榴社區（PHPWind 论坛）——独立 CDP 浏览器抓取链路，非 main.py 平台框架
+    T66Y = "t66y"
 
 
 class LoginTypeEnum(str, Enum):

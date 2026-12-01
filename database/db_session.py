@@ -22,6 +22,10 @@ from sqlalchemy.orm import sessionmaker
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 from .models import Base
+# 草榴论坛域的表（帖子/评论/图片/断点/日志）也注册到同一个 Base 上，
+# 这样 create_tables() 会一并建出来，不需要额外的迁移脚本。
+from . import models_t66y  # noqa: F401
+from . import models_t66y_cdp  # noqa: F401
 import config
 from config.db_config import mysql_db_config, sqlite_db_config, postgres_db_config
 

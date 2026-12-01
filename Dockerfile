@@ -287,6 +287,32 @@ RUN mkdir -p /app/data /app/browser_data /app/database /app/logs /app/deploy \
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 
+# -----------------------------------------------------------------------------
+# Stage 6：草榴社區 CDP 抓取用的 Playwright（library 镜像）
+#
+# 为什么 library 也要装：t66y 的 CDP 抓取链路（media_platform/t66y）由
+# **library 进程里的定时任务**执行（build_crawler_command 走
+# tools/t66y_cdp_cli），它 import playwright.async_api —— 缺这个包
+# 子进程会直接 ImportError 秒退。crawler 镜像本来就有（requirements-crawler.txt），
+# 这里只给 library 补上。
+#
+# 浏览器内核：playwright install --with-deps chromium 会连同系统库一起装齐
+# （与 crawler-runtime 阶段用同一条命令，避免两套依赖清单漂移）。
+# 不装内核时，CDP 模式连不上本机已开远程调试的浏览器 —— 自启降级路径会失效。
+# 用 PLAYWRIGHT_BROWSERS_PATH 固定到 /ms-playwright，避免落到 /root。
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ARG PIP_INDEX_URL=
+ARG PLAYWRIGHT_BROWSER=chromium
+ARG PLAYWRIGHT_DOWNLOAD_HOST=
+RUN PIP_ARGS="--no-cache-dir --retries 10 --timeout 120"; \
+    if [ -n "$PIP_INDEX_URL" ]; then PIP_ARGS="$PIP_ARGS -i $PIP_INDEX_URL"; fi; \
+    pip install $PIP_ARGS "playwright>=1.61.0" \
+    && if [ -n "$PLAYWRIGHT_DOWNLOAD_HOST" ]; then export PLAYWRIGHT_DOWNLOAD_HOST; fi; \
+    playwright install --with-deps "${PLAYWRIGHT_BROWSER}" \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
+              /usr/share/doc/* /usr/share/man/* /usr/share/info/* /root/.cache /tmp/*
+
 FROM browser-runtime AS app-browser
 
 COPY --from=app-source /app/ /app/

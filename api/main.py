@@ -39,7 +39,7 @@ from .routers import (crawler_router, data_router, websocket_router, export_rout
                       config_router, story_router, discover_router, accounts_router,
                       scheduler_router, stance_tags_router, s3_backup_router,
                       recipe_router, media_router, app_config_router, life_router,
-                      emoji_assets_router, videos_router)
+                      emoji_assets_router, videos_router, t66y_router, t66y_cdp_router)
 
 # Project root directory (used for running subprocesses like uv run main.py)
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -264,6 +264,14 @@ async def _install_loop_exception_handler():
     except Exception as e:
         print(f"[recipe] 启动任务创建失败（不影响 API）：{e}")
 
+    # 草榴社區（PHPWind 论坛）数据域：建表幂等 + 打印库内统计
+    try:
+        from .services import boot_tasks
+
+        boot_tasks.start_t66y_boot()
+    except Exception as e:
+        print(f"[t66y] 启动失败（不影响 API）：{e}")
+
 # CORS configuration - allow frontend dev server access
 app.add_middleware(
     CORSMiddleware,
@@ -292,6 +300,10 @@ app.include_router(stance_tags_router, prefix="/api")
 app.include_router(s3_backup_router, prefix="/api")
 app.include_router(videos_router, prefix="/api")
 app.include_router(emoji_assets_router, prefix="/api")
+# 草榴社區（PHPWind 论坛）增量爬虫数据接口
+app.include_router(t66y_router, prefix="/api")
+# 草榴社區 CDP 浏览器抓取结果接口
+app.include_router(t66y_cdp_router, prefix="/api")
 # 菜谱域（KitchenHelper）：/api/recipes、/api/media、/api/app-config
 app.include_router(recipe_router, prefix="/api")
 app.include_router(media_router, prefix="/api")
@@ -308,7 +320,8 @@ for _prefix, _routers in (
                       config_router, websocket_router)),
     ("/library/api", (story_router, data_router, discover_router, export_router,
                    stance_tags_router, s3_backup_router, recipe_router,
-                   media_router, app_config_router, videos_router)),
+                   media_router, app_config_router, videos_router, t66y_router,
+                   t66y_cdp_router)),
 ):
     for _r in _routers:
         app.include_router(_r, prefix=_prefix)

@@ -258,6 +258,8 @@ DIMENSION_BY_TASK_TYPE = {
     "profile": "author",
     "note": "note",
     "account": "account",
+    # 草榴社區：按板块抓取（target 是逗号分隔的板块 fid 列表）
+    "board": "board",
 }
 
 

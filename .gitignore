@@ -206,3 +206,6 @@ deploy/.env
 deploy/synology/docker-compose.prefilled.yml
 
 _t_*.json
+
+# 工具链自动生成的本地记忆目录（每个开发机的内容都不同，不该进仓库）
+.ai-memory/

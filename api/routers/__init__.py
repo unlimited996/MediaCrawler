@@ -50,6 +50,10 @@ _ROUTER_EXPORTS = {
     "login_session_router": ("login_session", "router"),
     "captcha_session_router": ("captcha_session", "router"),
     "emoji_assets_router": ("emoji_assets", "router"),
+    # 草榴社區（PHPWind 论坛）增量爬虫：帖子/评论/图片/断点/日志
+    "t66y_router": ("t66y", "router"),
+    # 草榴社區 CDP 浏览器抓取：分类/条目/分组
+    "t66y_cdp_router": ("t66y_cdp", "router"),
 }
 
 

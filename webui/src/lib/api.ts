@@ -2,6 +2,29 @@ import axios from 'axios'
 import type { QueueList, QueueAddPayload } from '@/types/crawler'
 import type { ScheduledTask, ScheduledTaskRun, SchedulerStatus,
               ScheduledTaskPayload, SchedulerDimensions } from '@/types/scheduler'
+import type { T66yBoard, T66yCheckpoint, T66yComment, T66yCrawlStatus, T66yImage,
+              T66yLogRow, T66yOverview, T66yThreadDetail, T66yThreadRow } from '@/types/t66y'
+import type { T66yCdpCategory, T66yCdpCateGroup, T66yCdpCrawlStatus, T66yCdpDeleted,
+              T66yCdpGroup, T66yCdpItem, T66yCdpOverview } from '@/types/t66yCdp'
+
+/** 草榴导出：完整结构化记录 */
+export interface T66yExportRecord extends T66yThreadRow {
+  content_text?: string | null
+  magnet_links?: string[]
+  image_urls?: string[]
+  image_status?: Record<string, string>
+  comments?: T66yComment[]
+  images?: T66yImage[]
+}
+
+export interface T66yExportPayload {
+  generated_at: string
+  source: string
+  total: number
+  records: T66yExportRecord[]
+  checkpoints: T66yCheckpoint[]
+  logs: T66yLogRow[]
+}
 
 const api = axios.create({
   // 2026-11-04 服务拆分为 crawler / data 两个独立应用后，URL 第一段就是服务名：
@@ -774,4 +797,110 @@ export const emojiAssetsApi = {
                linked_rows: number; objects_deleted: number }>(
       '/emoji-assets/detect', payload),
   remove: (id: number) => api.delete<{ ok: boolean; id: number }>(`/emoji-assets/${id}`),
+}
+
+// ---------------------------------------------------------------------------
+// 草榴社區（PHPWind 论坛）增量爬虫
+// ---------------------------------------------------------------------------
+export const t66yApi = {
+  /** 总览：帖子/评论/图片/磁力/待代理图片统计 + 断点 + 抓取状态 */
+  overview: () => api.get<T66yOverview>('/t66y/overview'),
+  /** 板块列表（带各自的增量断点） */
+  boards: () => api.get<{ boards: T66yBoard[]; total: number }>('/t66y/boards'),
+  /** 帖子列表 */
+  threads: (params: {
+    board_fid?: number
+    keyword?: string
+    has_magnet?: boolean
+    page?: number
+    size?: number
+  } = {}) => api.get<{
+    total: number
+    page: number
+    size: number
+    items: T66yThreadRow[]
+  }>('/t66y/threads', { params }),
+  /** 帖子详情：正文 / 磁力 / 图片状态 / 评论列表 */
+  thread: (tid: number) => api.get<T66yThreadDetail>(`/t66y/threads/${tid}`),
+  /** 增量断点列表 */
+  checkpoints: () => api.get<{ checkpoints: T66yCheckpoint[] }>('/t66y/checkpoints'),
+  /** 抓取日志：失败原因 / 重复帖子 / 跳过原因 */
+  logs: (params: {
+    level?: string
+    event?: string
+    board_fid?: number
+    tid?: number
+    limit?: number
+  } = {}) => api.get<{ logs: T66yLogRow[] }>('/t66y/logs', { params }),
+  /** 触发一次增量抓取（子进程执行） */
+  startCrawl: (params: {
+    boards?: string
+    max_board_pages?: number
+    max_threads?: number
+    max_thread_pages?: number
+    enable_comments?: boolean
+    download_images?: boolean
+  } = {}) => api.post<{ status: string; pid: number; cmd: string; log_file: string }>(
+    '/t66y/crawl', {}, { params }),
+  /** 抓取进程状态 */
+  crawlStatus: () => api.get<T66yCrawlStatus>('/t66y/crawl/status'),
+  /** 抓取进程实时输出 */
+  crawlLog: (limit = 200) => api.get<{ lines: string[] }>('/t66y/crawl/log', { params: { limit } }),
+  /** 导出完整结构化记录 */
+  exportRecords: (limit?: number) => api.get<T66yExportPayload>('/t66y/export', { params: { limit } }),
+}
+
+/**
+ * 草榴社區 CDP 浏览器抓取结果。
+ * 与上面的 t66yApi（HTTP 直连增量爬虫）是两条独立链路，数据落在 t66y_cdp_* 表。
+ */
+export const t66yCdpApi = {
+  /** 总览：条目数 / 分类数 / 最近抓取时间 */
+  overview: () => api.get<T66yCdpOverview>('/t66y/cdp/overview'),
+  /** 分类列表（站点原始分类） */
+  categories: () => api.get<{ categories: T66yCdpCategory[]; total: number }>(
+    '/t66y/cdp/categories'),
+  /** 按分类分组聚合 */
+  groups: () => api.get<{ groups: T66yCdpGroup[]; total: number }>('/t66y/cdp/groups'),
+  /** 按首页栏目分组（cateid）聚合 —— 与站点原版首页结构一致 */
+  cateGroups: () => api.get<{ groups: T66yCdpCateGroup[]; total: number }>(
+    '/t66y/cdp/cate-groups'),
+  /** 已删除帖子（黑名单） */
+  deleted: () => api.get<{ items: T66yCdpDeleted[]; total: number }>('/t66y/cdp/deleted'),
+  /** 删除一条帖子（删条目 + 记黑名单，后续抓取不再收录该 id） */
+  deleteItem: (id: number) => api.delete<{ deleted: boolean; item_key: string; title: string }>(
+    `/t66y/cdp/items/${id}`),
+  /** 条目列表（分类筛选 / 关键词 / 时间范围 / 排序 / 分页） */
+  items: (params: {
+    category_fid?: number
+    cate_id?: number
+    keyword?: string
+    author?: string
+    tags?: string
+    tag_match?: 'any' | 'all'
+    start_time?: string
+    end_time?: string
+    sort?: string
+    page?: number
+    size?: number
+  } = {}) => api.get<{
+    total: number
+    page: number
+    size: number
+    items: T66yCdpItem[]
+  }>('/t66y/cdp/items', { params }),
+  /** 条目详情（完整正文） */
+  item: (id: number) => api.get<T66yCdpItem>(`/t66y/cdp/items/${id}`),
+  /** 触发一次 CDP 抓取（子进程执行） */
+  startCrawl: (params: {
+    boards?: string
+    max_categories?: number
+    max_items?: number
+    list_only?: boolean
+  } = {}) => api.post<{ status: string; pid: number; cmd: string; log_file: string; note?: string }>(
+    '/t66y/cdp/crawl', {}, { params }),
+  /** 抓取进程状态 */
+  crawlStatus: () => api.get<T66yCdpCrawlStatus>('/t66y/cdp/crawl/status'),
+  /** 抓取进程实时输出 */
+  crawlLog: (limit = 200) => api.get<{ lines: string[] }>('/t66y/cdp/crawl/log', { params: { limit } }),
 }
