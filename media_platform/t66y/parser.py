@@ -631,3 +631,64 @@ def is_login_page(html: str) -> bool:
     if not html:
         return False
     return bool(re.search(r'login\.php', html)) and bool(re.search(r'name="pwuser"|name="pwpwd"', html))
+
+
+#: 游客翻页触顶时站点返回的提示（PHPWind 的「論壇提示」页）。
+#: 实测文案：「您沒有登錄或者您沒有權限訪問此頁面…您還沒有登錄或註冊，
+#! 暫時不能使用此功能!! 您還不是論壇會員,請先登錄論壇」
+_LOGIN_WALL_MARKERS = (
+    "您沒有登錄或者您沒有權限訪問此頁面",
+    "您還沒有登錄或註冊",
+    "您還不是論壇會員",
+    "論壇提示",
+)
+
+
+def is_login_wall(html: str) -> bool:
+    """判断是不是「游客权限不足」的提示页。
+
+    **与真正的末页必须区分开**：
+      * 真末页：列表解析出 0 条 —— 该板块确实翻到底了；
+      * 权限墙：游客只能翻前 100 页，第 101 页起返回「您沒有登錄…請先登錄論壇」，
+        页面里一条帖子都没有，但站点后面还有几十上百页。
+
+    两者 HTML 都不含帖子行（解析结果都是 0），如果不区分，
+    就会把「游客只能看 100 页」误报成「该板块已抓完」——
+    2026-12-02 实测踩过：fid=2 有 189,675 个主题，101 页返回权限墙，
+    却被记成 list_complete（看起来抓完了，实际只拿到 5.3%）。
+    """
+    if not html:
+        return False
+    if not any(m in html for m in _LOGIN_WALL_MARKERS):
+        return False
+    # 确认页面里确实没有帖子行（是提示页而不是正常列表页）
+    return not re.search(r'class="tr3 t_one tac"', html)
+
+
+#: 站点风控/限流时的拦截页特征。
+#: 2026-12-02 实测：连续翻页太快后，站点对所有板块页一律返回
+#: `<title>403 Forbidden</title>`（含 fid=22/21/10 等，与是否游客无关）。
+#: 半小时左右自动恢复 —— 说明是**临时限流**，不是永久封禁。
+FORBIDDEN_MARKERS = (
+    "<title>403 Forbidden</title>",
+    "403 Forbidden",
+    "<title>404 Not Found</title>",
+)
+
+
+def is_forbidden(html: str) -> bool:
+    """判断是不是被站点限流/拦截（403/404 拦截页）。
+
+    **必须与「末页」「权限墙」区分开**：这三种情况解析结果都是 0 条帖子，
+    但处置完全不同：
+      * 末页   → 标记完成，结束该板块；
+      * 权限墙 → 标记完成（游客能看的部分已到底）；
+      * 403    → **不能标记完成**！站点只是暂时限流，等会儿重试还能拿到。
+    把 403 当成末页 → 该板块被永久跳过 → 数据静默缺失
+    （2026-12-02 实测：fid=22 只抓到 199 条就"翻完"了，
+      fid=21 停在 70 页，后面 5 个板块 0 条目，全是这个原因）。
+    """
+    if not html:
+        return False
+    head = html[:3000]
+    return any(m in head for m in FORBIDDEN_MARKERS)

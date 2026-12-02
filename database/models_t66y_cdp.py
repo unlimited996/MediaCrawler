@@ -53,6 +53,11 @@ class T66yCdpCategory(Base):
     #: 首页分组名（如「BT電影下載」）
     cate_name = Column(Text, comment="首页分组名（cateid 对应的标题）")
     last_crawled_at = Column(DateTime, comment="最近一次抓取该分类的时间")
+    #: 翻页断点：上次抓到的页码（全量抓取必备 —— 285 万主题不可能一轮跑完，
+    #: 中断后必须能从上次的位置继续，而不是从头翻）。
+    last_page = Column(Integer, default=0, comment="上次抓到的列表页码（断点续抓用）")
+    #: 该板块是否已翻到最后一页（1 = 翻完了，下次可跳过）
+    list_complete = Column(Boolean, default=False, comment="列表是否已翻完（到末页）")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 

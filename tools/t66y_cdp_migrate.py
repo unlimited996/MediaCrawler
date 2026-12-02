@@ -30,6 +30,8 @@ MIGRATIONS = {
     "t66y_cdp_category": [
         ("cate_id", "INTEGER", "cate_id INTEGER DEFAULT 0"),
         ("cate_name", "TEXT", "cate_name TEXT"),
+        ("last_page", "INTEGER", "last_page INTEGER DEFAULT 0"),
+        ("list_complete", "BOOLEAN", "list_complete BOOLEAN DEFAULT 0"),
     ],
     "t66y_cdp_item": [
         ("cate_id", "INTEGER", "cate_id INTEGER DEFAULT 0"),

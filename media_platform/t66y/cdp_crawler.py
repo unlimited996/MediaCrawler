@@ -32,6 +32,8 @@ from config import t66y_config
 from .parser import (
     extract_tags,
     is_age_gate,
+    is_forbidden,
+    is_login_wall,
     parse_board_threads,
     parse_boards,
     parse_homepage_groups,
@@ -55,6 +57,12 @@ class CdpCrawlStats:
     #: 因已被用户删除而跳过的帖子数
     items_skipped_deleted: int = 0
     pages_opened: int = 0
+    #: 抓取失败的页数（网络/解析异常）
+    pages_failed: int = 0
+    #: 命中游客权限墙的板块数（游客最多翻 100 页，需登录才能更深）
+    boards_login_wall: int = 0
+    #: 遭遇站点限流（403）的次数
+    boards_rate_limited: int = 0
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
 
@@ -105,6 +113,8 @@ class CdpBrowserSession:
                           or "can.tcp.pp.ua")
         #: 年龄门禁 cookie 是否已设置
         self._age_gate_ready = False
+        #: 复用的标签页（全量抓取时每页新建+关闭标签页是纯开销）
+        self._page = None
 
     async def start(self) -> None:
         """连接浏览器（优先连已有的，失败则自启一个）。"""
@@ -145,26 +155,49 @@ class CdpBrowserSession:
     async def _connect_existing(self) -> None:
         """连接用户已开远程调试的浏览器。
 
-        关键：Chrome 136+ 的 `chrome://inspect/#remote-debugging` 开启后，
-        **HTTP 端点（/json/version、/json/list）全部 404**，但 WebSocket
-        固定路径 `ws://host:port/devtools/browser` 是可用的（需要用户在
-        弹出的确认框点允许）。
+        两种模式的 ws 端点形态不同，两条都要试：
+          * **自启实例**（`--remote-debugging-port`）：`/json/version` 可用，
+            ws 地址带 UUID（`/devtools/browser/<uuid>`）。固定路径
+            `/devtools/browser` 在这里返回 **404**。
+          * **chrome://inspect 模式**（Chrome 136+）：HTTP 端点全 404，
+            只有固定路径 `ws://host:port/devtools/browser` 可用
+            （需要用户在弹出的确认框点允许）。
 
-        所以这里不走项目 cdp_browser 的"先试 ws 失败再回落 /json/version"
-        路径（那条路在本机必然失败并白等 60 秒），直接用短超时的 ws 直连。
+        早期版本这里**只试固定路径**，对自启实例必然 404 → 白等 15s 超时 →
+        接着走 `_self_launch` → 每次 CLI 都新起一个 Chrome（端口冲突时
+        残留一堆僵尸进程，2026-12-02 实测积到 5 个抢同一端口）。
+        现在两条路径都试，且**先试 /json/version**（自启实例走这条，快且准）。
         """
-        ws_url = f"ws://{self.host}:{self.port}/devtools/browser"
-        browser = await self._pw.chromium.connect_over_cdp(ws_url, timeout=15000)
-        contexts = browser.contexts
-        if not contexts:
-            contexts = [await browser.new_context()]
-        self.manager = CDPBrowserManager()
-        self.manager.browser = browser
-        self.manager.browser_context = contexts[0]
-        self.manager.debug_port = self.port
-        self.manager.connect_existing = True
-        self.manager._keep_browser_open = True
-        self.context = contexts[0]
+        errors: List[str] = []
+        for ws_url in (await self._ws_url_for_port(self.port),
+                       f"ws://{self.host}:{self.port}/devtools/browser"):
+            if not ws_url:
+                continue
+            try:
+                browser = await self._pw.chromium.connect_over_cdp(ws_url, timeout=15000)
+                contexts = browser.contexts
+                if not contexts:
+                    # ⚠️ 这里**不能** browser.close()：它是别人（用户/自启实例）
+                    # 已经开着的浏览器，close 会把它整个关掉。
+                    # 只断开我们的 CDP 连接即可。
+                    try:
+                        await browser.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                if not contexts:
+                    contexts = [await browser.new_context()]
+                self.manager = CDPBrowserManager()
+                self.manager.browser = browser
+                self.manager.browser_context = contexts[0]
+                self.manager.debug_port = self.port
+                self.manager.connect_existing = True
+                self.manager._keep_browser_open = True
+                self.context = contexts[0]
+                return
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{ws_url}: {e}")
+        raise RuntimeError("；".join(errors) or "无可用调试端点")
 
     async def _self_launch(self) -> None:
         """自己拉起一个带调试端口的浏览器（复用项目的 BrowserLauncher）。
@@ -253,7 +286,13 @@ class CdpBrowserSession:
                 browser = await self._pw.chromium.connect_over_cdp(ws_url, timeout=8000)
                 contexts = browser.contexts
                 if not contexts:
-                    await browser.close()
+                    # ⚠️ 不能 browser.close()：这是别人已经开着的浏览器实例，
+                    # close 会把它整个关掉（自启实例被关 → 下次又要重起、
+                    # 端口冲突残留僵尸进程）。只断开 CDP 连接。
+                    try:
+                        await browser.close()
+                    except Exception:  # noqa: BLE001
+                        pass
                     continue
                 self.manager = CDPBrowserManager()
                 self.manager.browser = browser
@@ -307,13 +346,16 @@ class CdpBrowserSession:
         年龄门禁：站点对未声明年龄的访问返回 nginx 欢迎页 + JS 挑战脚本。
         这里先用站点自己的 cookie（``ismob=0``）过门禁；拿不到就等
         挑战脚本执行完再重试一次。
+
+        标签页复用：原来每次都 new_page() + close()，实测 new_page 约 1.1s
+        —— 全量抓取要翻几万页，这部分是纯开销。现在复用同一个标签页，
+        出错时丢弃重建（页面崩了/被关掉都能自愈）。
         """
         if self.context is None:
             raise RuntimeError("浏览器会话未启动")
-        page = None
+        await self._ensure_age_gate()
+        page = await self._get_page()
         try:
-            await self._ensure_age_gate()
-            page = await self.context.new_page()
             html = await self._load(page, url, wait_selector)
             if is_age_gate(html):
                 # 挑战脚本可能需要时间执行，等它跑完再刷新一次
@@ -321,12 +363,33 @@ class CdpBrowserSession:
                 await page.wait_for_timeout(3000)
                 html = await self._load(page, url, wait_selector)
             return html
-        finally:
-            if page is not None:
-                try:
-                    await page.close()
-                except Exception:  # noqa: BLE001
-                    pass
+        except Exception:
+            # 标签页可能已崩/被关：丢弃，下次重新开
+            await self._drop_page()
+            raise
+
+    async def _get_page(self):
+        """取可复用的标签页（不存在则新建）。"""
+        if self._page is not None:
+            try:
+                if not self._page.is_closed():
+                    return self._page
+            except Exception:  # noqa: BLE001
+                pass
+            self._page = None
+        self._page = await self.context.new_page()
+        return self._page
+
+    async def _drop_page(self) -> None:
+        """丢弃复用的标签页（出错时调用，下次会重建）。"""
+        if self._page is None:
+            return
+        try:
+            if not self._page.is_closed():
+                await self._page.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._page = None
 
     async def _load(self, page, url: str, wait_selector: str) -> str:
         """导航 + 等待渲染 + 取 DOM。"""
@@ -338,8 +401,11 @@ class CdpBrowserSession:
                 await page.wait_for_selector(wait_selector, timeout=8000)
             except Exception:  # noqa: BLE001 —— 站点改版时选择器可能失效，不中断
                 utils.logger.warning(f"[t66y-cdp] 选择器未出现：{wait_selector}")
-        # 站点有 JS 渲染的痕迹（时间戳替换成「19 年前」等），等一小会儿让 DOM 稳定
-        await page.wait_for_timeout(600)
+        # 站点有 JS 渲染的痕迹（时间戳替换成「19 年前」等）。
+        # 等渲染稳定：选择器命中说明目标节点已就绪，再给一点余量让
+        # 站点自己的 JS 把时间戳/计数替换完 —— 但别写死 600ms，
+        # 全量抓取几万页时这 0.6s/页就是好几小时。
+        await page.wait_for_timeout(150)
         return await page.content()
 
     async def _ensure_age_gate(self) -> None:
@@ -362,7 +428,17 @@ class CdpBrowserSession:
             utils.logger.warning(f"[t66y-cdp] 设置年龄门禁 cookie 失败：{e}")
 
     async def stop(self) -> None:
-        """断开连接（不关闭用户的浏览器）。"""
+        """断开连接（不关闭用户的浏览器）。
+
+        ⚠️ 这里会关闭 **Playwright driver**（`self._pw.stop()`）。
+        所以**一个进程里只能建一次 session**：每建一次就 stop 一次，
+        第二个板块开始就会报
+        `Connection closed while reading from the driver`
+        （2026-12-02 实测：按板块循环调 crawler.start() 就是这么挂的）。
+        要跑多个板块，请在**同一次 start() 里**跑完（crawler.start()
+        内部本来就会遍历所有板块），或复用同一个 session。
+        """
+        await self._drop_page()
         if self.manager is not None:
             try:
                 await self.manager.cleanup(auto_close=False)
@@ -375,10 +451,25 @@ class CdpBrowserSession:
             except Exception:  # noqa: BLE001
                 pass
             self._pw = None
+        if self._pw_ctx is not None:
+            try:
+                await self._pw_ctx.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            self._pw_ctx = None
 
 
 class CdpUnavailableError(RuntimeError):
     """本机浏览器 CDP 不可用。"""
+
+
+class RateLimitedError(RuntimeError):
+    """被站点限流（403 Forbidden 等）。
+
+    2026-12-02 实测：连续翻页过快后站点对所有板块页返回 403，
+    约半小时后自动恢复 —— 是**临时**限流，不是永久封禁。
+    所以遇到它必须：中断当前板块、**不标记完成**、退避后重试。
+    """
 
 
 class T66yCdpCrawler:
@@ -392,6 +483,8 @@ class T66yCdpCrawler:
         max_items_per_category: int = 0,
         max_board_pages: int = 1,
         include_content: bool = True,
+        resume: bool = False,
+        page_interval: Optional[float] = None,
         store=None,
     ) -> None:
         self.base_url = t66y_config.T66Y_BASE_URL
@@ -403,13 +496,24 @@ class T66yCdpCrawler:
         self.max_board_pages = max(1, max_board_pages)
         #: 是否抓帖子正文（False = 只抓列表层，快很多）
         self.include_content = include_content
+        #: 是否从翻页断点续抓（全量抓取必备）
+        self.resume = resume
+        #: 列表页之间的间隔（秒）—— 防站点限流（403）
+        self.page_interval = max(0.0, float(page_interval or 0))
         self.stats = CdpCrawlStats()
         self._store = store
         self._session: Optional[CdpBrowserSession] = None
 
     # ------------------------------------------------------------------
     async def start(self) -> CdpCrawlStats:
-        """跑完一轮 CDP 抓取。"""
+        """跑完一轮 CDP 抓取（自建 session，用完即销）。
+
+        ⚠️ 一个进程里**只能调一次**：`session.stop()` 会关闭 Playwright driver，
+        第二次 start() 可能拿到已失效的 driver
+        （`Connection closed while reading from the driver`）。
+        要在同一个进程里跑多轮，请改用 `crawl_boards()` +
+        外部自建并复用的 session（见 tools/t66y_full_crawl.py）。
+        """
         from .store_cdp import T66yCdpStore
 
         store = self._store or T66yCdpStore()
@@ -423,21 +527,36 @@ class T66yCdpCrawler:
         self._session = session
         try:
             await session.start()
-            boards = await self.discover_categories(session, store)
-            self.stats.categories_found = len(boards)
-            for idx, board in enumerate(boards):
-                if self.max_categories and idx >= self.max_categories:
-                    break
-                try:
-                    await self.crawl_category(session, store, board)
-                    self.stats.categories_crawled += 1
-                except Exception as e:  # noqa: BLE001 —— 单个分类失败不影响其它
-                    self.stats.categories_failed += 1
-                    utils.logger.warning(f"[t66y-cdp] 分类 fid={board.fid} 抓取失败：{e}")
+            await self.crawl_boards(session, store)
         finally:
             self.stats.finished_at = time.time()
             await session.stop()
         utils.logger.info(f"[t66y-cdp] 本轮结束：{self.stats.to_dict()}")
+        return self.stats
+
+    async def crawl_boards(self, session: CdpBrowserSession, store) -> CdpCrawlStats:
+        """用**已有 session** 跑一轮（不建也不销 session）。
+
+        供长任务在同一进程里反复调用：session 只建一次，
+        避免 Playwright driver 被 stop() 关闭后重建失败。
+        """
+        boards = await self.discover_categories(session, store)
+        self.stats.categories_found = len(boards)
+        for idx, board in enumerate(boards):
+            if self.max_categories and idx >= self.max_categories:
+                break
+            try:
+                await self.crawl_category(session, store, board)
+                self.stats.categories_crawled += 1
+            except RateLimitedError as e:
+                # 限流：整个站点都被挡了，继续抓下一个板块也是 403。
+                # 直接中止本轮，让上层退避后重来（断点已保留）。
+                self.stats.boards_rate_limited += 1
+                utils.logger.warning(f"[t66y-cdp] 站点限流，中止本轮：{e}")
+                raise
+            except Exception as e:  # noqa: BLE001 —— 单个分类失败不影响其它
+                self.stats.categories_failed += 1
+                utils.logger.warning(f"[t66y-cdp] 分类 fid={board.fid} 抓取失败：{e}")
         return self.stats
 
     # ------------------------------------------------------------------
@@ -454,6 +573,16 @@ class T66yCdpCrawler:
                 "确认年龄提示后重试。"
             )
         boards = parse_boards(html, self.base_url)
+        # 首页本身也被限流时（403）：必须中止，不能当成「站点没有板块」。
+        # 否则一轮什么都没抓到就结束 → 上层立刻进下一轮 → 高频空转，
+        # 而且真正的原因（限流）被掩盖成「发现分类 0 个」。
+        if is_forbidden(html) or not boards:
+            if is_forbidden(html):
+                self.stats.boards_rate_limited += 1
+                utils.logger.warning(
+                    "[t66y-cdp] 首页被站点限流（403），中止本轮并退避"
+                )
+                raise RateLimitedError("首页返回 403（站点限流）")
         # 首页栏目分组（cateid）：「BT電影下載」「草榴休閑區」等 ——
         # 站点原版就是按这个分组的，前端照原样折叠展示。
         groups = parse_homepage_groups(html, self.base_url)
@@ -496,45 +625,143 @@ class T66yCdpCrawler:
     async def crawl_category(
         self, session: CdpBrowserSession, store, board: Board
     ) -> None:
-        """抓一个分类：翻页 → 帖子列表 → 详情 → 落库。"""
+        """抓一个分类：翻页 → 帖子列表 → 详情 → 落库。
+
+        翻页断点：全站 285 万主题，一轮跑不完，中断后必须能从上次的位置继续。
+        断点存在 t66y_cdp_category.last_page（已抓到的最大页码），
+        list_complete=1 表示已翻到末页，下次直接跳过该板块。
+        """
         utils.logger.info(f"[t66y-cdp] 抓分类 fid={board.fid} {board.name}")
         crawled = 0
         # 已删除帖子的黑名单：这些帖子不再抓取（需求：删除后不再抓取该 id 的帖子）
         async with store.session() as db:
             deleted = await store.deleted_keys(db) if db is not None else set()
+        # 翻页断点
+        cursor = {"last_page": 0, "list_complete": False}
+        if self.resume and db is not None:
+            cursor = await store.get_page_cursor(db, board.fid)
+            if cursor.get("list_complete"):
+                utils.logger.info(
+                    f"[t66y-cdp] fid={board.fid} 列表已翻完（断点标记），跳过"
+                )
+                return
+            if cursor.get("last_page"):
+                utils.logger.info(
+                    f"[t66y-cdp] fid={board.fid} 从第 {cursor['last_page'] + 1} 页续抓"
+                )
         if deleted:
             utils.logger.info(
                 f"[t66y-cdp] 跳过已删除帖子 {len(deleted)} 个（黑名单）"
             )
-        for page_no in range(1, self.max_board_pages + 1):
+        start_page = int(cursor.get("last_page") or 0) + 1
+        last_done = start_page - 1
+        # DB session **按页开**（页末 commit），不是整个板块共用一个。
+        # 为什么不是板块级：长期持有一个 session 会让 SQLAlchemy 连接池
+        # 一直挂着不归还，GC 时刷
+        # 「The garbage collector is trying to clean up non-checked-in connection」
+        # 警告（实测刷了 26 次，把真实错误都淹了）。
+        # 为什么不是逐条开：逐条开+commit 时 299 条要 75s（占整轮 88s 的 85%），
+        # 全量抓取根本跑不完。页级是折中：每页一次事务提交，连接用完即归还。
+        for page_no in range(start_page, start_page + self.max_board_pages):
             url = f"{self.base_url}/thread0806.php?fid={board.fid}&search=&page={page_no}"
-            html = await session.fetch_html(url, wait_selector="tr.tr3.t_one.tac")
+            # 页间隔：防站点限流（403）。不设间隔时连续翻页约 1.5s/页，
+            # 跑满几个板块后站点会对所有板块页返回 403（2026-12-02 实测）。
+            if self.page_interval and page_no > start_page:
+                await asyncio.sleep(self.page_interval)
+            try:
+                html = await session.fetch_html(url, wait_selector="tr.tr3.t_one.tac")
+            except Exception as e:  # noqa: BLE001
+                # 网络/解析异常：不推进断点，下次从这一页重来
+                self.stats.pages_failed += 1
+                utils.logger.warning(
+                    f"[t66y-cdp] fid={board.fid} 第 {page_no} 页抓取失败：{e}"
+                )
+                break
             self.stats.pages_opened += 1
             items = parse_board_threads(html, self.base_url, board)
             if not items:
-                break
-            for item in items:
-                if self.max_items_per_category and crawled >= self.max_items_per_category:
-                    break
-                # 黑名单命中 → 直接跳过，不再进详情页（省掉一次网络往返）
-                if str(item.tid) in deleted:
-                    self.stats.items_skipped_deleted += 1
-                    continue
-                self.stats.items_found += 1
-                # 计数放在 try 之前：单条失败不能让它无限重来
-                crawled += 1
-                try:
-                    await self._crawl_item(session, store, board, item)
-                except Exception as e:  # noqa: BLE001
-                    self.stats.items_failed += 1
+                # 空列表有三种原因，处置完全不同，**必须区分**：
+                #   a) 403 限流 —— 站点暂时拦截，等会儿重试还能拿到。
+                #      绝不能标记完成，否则该板块被永久跳过、数据静默缺失。
+                #   b) 权限墙 —— 游客只能翻前 100 页，后面有内容但要登录。
+                #   c) 真末页 —— 确实翻到底了。
+                if is_forbidden(html):
+                    self.stats.boards_rate_limited += 1
                     utils.logger.warning(
-                        f"[t66y-cdp] 帖子 tid={item.tid} 处理失败：{e}"
+                        f"[t66y-cdp] fid={board.fid} 第 {page_no} 页被站点限流"
+                        f"（403），**不标记完成**，稍后重试该板块"
                     )
+                    raise RateLimitedError(
+                        f"fid={board.fid} 第 {page_no} 页返回 403（站点限流）"
+                    )
+                if is_login_wall(html):
+                    self.stats.boards_login_wall += 1
+                    utils.logger.info(
+                        f"[t66y-cdp] fid={board.fid} 第 {page_no} 页命中游客权限墙"
+                        f"（站点限制：游客最多翻 100 页），该板块公开可访问部分已抓完"
+                    )
+                    async with store.session() as db_end:
+                        if db_end is not None:
+                            await store.set_page_cursor(
+                                db_end, board.fid, last_page=last_done, list_complete=True
+                            )
+                            await db_end.commit()
+                    break
+                utils.logger.info(
+                    f"[t66y-cdp] fid={board.fid} 第 {page_no} 页无内容，列表翻完"
+                )
+                async with store.session() as db_end:
+                    if db_end is not None:
+                        await store.set_page_cursor(
+                            db_end, board.fid, last_page=last_done, list_complete=True
+                        )
+                        await db_end.commit()
+                break
+            # 本页数据落库：页级 session，用完即归还
+            async with store.session() as db:
+                for item in items:
+                    if self.max_items_per_category and crawled >= self.max_items_per_category:
+                        # 达到本板块上限 → **停止翻页**。
+                        # 原来只 break 内层，外层还会继续翻 page_no+1、page_no+2…
+                        # 每页一次网络往返，纯属浪费（全量抓取时这是数量级的浪费）。
+                        utils.logger.info(
+                            f"[t66y-cdp] fid={board.fid} 已达本轮上限 "
+                            f"{self.max_items_per_category} 条，停止翻页"
+                        )
+                        if db is not None:
+                            await store.set_page_cursor(
+                                db, board.fid, last_page=last_done
+                            )
+                            await db.commit()
+                        return
+                    # 黑名单命中 → 直接跳过，不再进详情页（省掉一次网络往返）
+                    if str(item.tid) in deleted:
+                        self.stats.items_skipped_deleted += 1
+                        continue
+                    self.stats.items_found += 1
+                    # 计数放在 try 之前：单条失败不能让它无限重来
+                    crawled += 1
+                    try:
+                        await self._crawl_item(session, store, board, item, db=db)
+                    except Exception as e:  # noqa: BLE001
+                        self.stats.items_failed += 1
+                        utils.logger.warning(
+                            f"[t66y-cdp] 帖子 tid={item.tid} 处理失败：{e}"
+                        )
+                # 本页处理完 → 推进断点（中断后从下一页继续）并提交本页数据
+                last_done = page_no
+                if db is not None:
+                    await store.set_page_cursor(db, board.fid, last_page=last_done)
+                    await db.commit()
 
     async def _crawl_item(
-        self, session: CdpBrowserSession, store, board: Board, item: ThreadItem
+        self, session: CdpBrowserSession, store, board: Board, item: ThreadItem,
+        db=None,
     ) -> None:
-        """抓单条：详情页正文 → 落库（去重）。"""
+        """抓单条：详情页正文 → 落库（去重）。
+
+        ``db`` 传入时复用外层 session（页级批量提交）；为 None 时自开一个。
+        """
         content_text = ""
         content_html = ""
         summary = ""
@@ -559,32 +786,46 @@ class T66yCdpCrawler:
                 author = topic.author or author
             summary = strip_tags(content_text)[:200]
 
-        async with store.session() as db:
-            if db is None:
+        if db is not None:
+            await self._save_item(db, store, board, item, content_text, content_html,
+                                 summary, image_urls, published_ts, author, source_url)
+            return
+
+        async with store.session() as own_db:
+            if own_db is None:
                 return
-            is_new = await store.upsert_item(
-                db,
-                item_key=str(item.tid),
-                category_fid=board.fid,
-                category_name=board.name,
-                cate_id=board.cate_id,
-                cate_name=board.cate_name,
-                title=item.title,
-                content_text=content_text,
-                content_html=content_html,
-                summary=summary or item.title[:200],
-                author=author,
-                tags=extract_tags(content_text),
-                reply_count=item.reply_count,
-                like_count=item.like_count,
-                image_urls=image_urls,
-                source_url=source_url,
-                board_url=board.url,
-                source_site=self.base_url,
-                published_ts=published_ts,
-                crawled_at=datetime.now(),
-            )
-            if is_new:
-                self.stats.items_new += 1
-            else:
-                self.stats.items_updated += 1
+            await self._save_item(own_db, store, board, item, content_text, content_html,
+                                  summary, image_urls, published_ts, author, source_url)
+
+    async def _save_item(
+        self, db, store, board: Board, item: ThreadItem,
+        content_text: str, content_html: str, summary: str,
+        image_urls: List[str], published_ts: int, author: str, source_url: str,
+    ) -> None:
+        """把一条帖子落库（去重）。"""
+        is_new = await store.upsert_item(
+            db,
+            item_key=str(item.tid),
+            category_fid=board.fid,
+            category_name=board.name,
+            cate_id=board.cate_id,
+            cate_name=board.cate_name,
+            title=item.title,
+            content_text=content_text,
+            content_html=content_html,
+            summary=summary or item.title[:200],
+            author=author,
+            tags=extract_tags(content_text),
+            reply_count=item.reply_count,
+            like_count=item.like_count,
+            image_urls=image_urls,
+            source_url=source_url,
+            board_url=board.url,
+            source_site=self.base_url,
+            published_ts=published_ts,
+            crawled_at=datetime.now(),
+        )
+        if is_new:
+            self.stats.items_new += 1
+        else:
+            self.stats.items_updated += 1

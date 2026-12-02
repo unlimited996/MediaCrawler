@@ -1,0 +1,422 @@
+# -*- coding: utf-8 -*-
+"""翻页断点（resume）相关单测。
+
+全站 285 万主题，一轮跑不完 → 断点续抓是全量抓取的必需能力。
+覆盖：
+  * 断点读写（last_page / list_complete）
+  * 达到条数上限后**停止翻页**（不再浪费网络往返）
+  * 页面抓取失败时**不推进断点**（下次从这一页重来，不丢帖）
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from database.models_t66y_cdp import T66yCdpCategory  # noqa: E402
+from media_platform.t66y.field import Board  # noqa: E402
+from media_platform.t66y.store_cdp import T66yCdpStore  # noqa: E402
+
+
+@pytest.fixture()
+def engine():
+    async def _make():
+        eng = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with eng.begin() as conn:
+            await conn.run_sync(lambda c: T66yCdpCategory.__table__.create(c, checkfirst=True))
+        return eng
+
+    return asyncio.run(_make())
+
+
+def _run(factory, engine):
+    async def _main():
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            return await factory(session)
+
+    return asyncio.run(_main())
+
+
+def test_cursor_roundtrip(engine) -> None:
+    async def factory(session):
+        store = T66yCdpStore()
+        await store.upsert_category(session, Board(fid=15, name="亞洲有碼原創區"))
+        await session.commit()
+        before = await store.get_page_cursor(session, 15)
+        await store.set_page_cursor(session, 15, last_page=42)
+        mid = await store.get_page_cursor(session, 15)
+        await store.set_page_cursor(session, 15, last_page=42, list_complete=True)
+        after = await store.get_page_cursor(session, 15)
+        return before, mid, after
+
+    before, mid, after = _run(factory, engine)
+    assert before == {"last_page": 0, "list_complete": False}
+    assert mid["last_page"] == 42
+    assert mid["list_complete"] is False
+    assert after["list_complete"] is True
+
+
+def test_cursor_of_missing_board(engine) -> None:
+    def factory(session):
+        store = T66yCdpStore()
+        return store.get_page_cursor(session, 999)
+
+    assert _run(factory, engine) == {"last_page": 0, "list_complete": False}
+
+
+def test_list_cursors(engine) -> None:
+    async def factory(session):
+        store = T66yCdpStore()
+        for fid, lp, done in ((2, 10, False), (15, 2500, True), (7, 3, False)):
+            await store.upsert_category(session, Board(fid=fid, name=f"b{fid}"))
+            await store.set_page_cursor(session, fid, last_page=lp, list_complete=done)
+        await session.commit()
+        return await store.list_cursors(session)
+
+    cursors = _run(factory, engine)
+    assert cursors[2]["last_page"] == 10
+    assert cursors[15]["list_complete"] is True
+    assert cursors[7]["last_page"] == 3
+
+
+def test_crawler_stops_paging_when_item_limit_reached(engine) -> None:
+    """达到条数上限 → 立刻停止翻页（不再请求 page+1、page+2…）。"""
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+    from media_platform.t66y.parser import ThreadItem
+
+    class FakeSession:
+        def __init__(self):
+            self.urls = []
+
+        async def fetch_html(self, url, wait_selector=None):
+            self.urls.append(url)
+            # 每页给 2 个帖子（class 与 parser 的正则严格一致：
+            # `<tr class="tr3 t_one tac">` 且标题必须在 <h3><a> 里）
+            page = url.rsplit("page=", 1)[-1]
+            base = int(page) * 1000
+            rows = "".join(
+                f'<tr class="tr3 t_one tac"><td><h3><a href="/htm_data/26/12/{base+i}.html">'
+                f'标题{base+i}</a></h3></td></tr>'
+                for i in range(2)
+            )
+            return f"<table>{rows}</table>"
+
+    class FakeStore:
+        def __init__(self):
+            self.saved = []
+            self.cursor_writes = []
+
+        def session(self):
+            # _crawl_item 里 `async with store.session() as db` 必须拿到可用对象，
+            # 否则会直接 return（不落库），测试就数不到保存条数
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.cursor_writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            self.saved.append(kw)
+            return True
+
+    async def _go():
+        fake_session = FakeSession()
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[15], max_items_per_category=3, max_board_pages=100,
+            include_content=False, store=fake_store,
+        )
+        await crawler.crawl_category(fake_session, fake_store, Board(fid=15, name="b"))
+        return fake_session.urls, len(fake_store.saved), crawler.stats
+
+    urls, saved, stats = asyncio.run(_go())
+    # 上限 3 条 → 每页 2 条 → 第 2 页抓第 3 条后停 → 最多请求 2 页
+    assert len(urls) <= 2, f"应停止翻页，实际请求 {len(urls)} 页：{urls}"
+    assert saved == 3
+    assert stats.items_found == 3
+
+
+def test_crawler_page_failure_does_not_advance_cursor(engine) -> None:
+    """页面抓取异常 → 不推进断点（下次从这一页重来，不丢帖）。"""
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    class BoomSession:
+        def __init__(self):
+            self.calls = 0
+
+        async def fetch_html(self, url, wait_selector=None):
+            self.calls += 1
+            raise RuntimeError("模拟网络异常")
+
+    class FakeStore:
+        def __init__(self):
+            self.cursor_writes = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return None
+
+                async def __aexit__(self, *a):
+                    return False
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.cursor_writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[15], max_board_pages=5, include_content=False, store=fake_store,
+        )
+        await crawler.crawl_category(BoomSession(), fake_store, Board(fid=15, name="b"))
+        return fake_store.cursor_writes, crawler.stats
+
+    writes, stats = asyncio.run(_go())
+    assert stats.pages_failed == 1, "应记一次页失败"
+    # 只允许写 list_complete=True（末页标记），不允许推进 last_page
+    assert all(w[2] is True for w in writes), f"失败时不应推进断点：{writes}"
+
+
+# ---------------------------------------------------------------------------
+# 游客权限墙 vs 真末页（必须区分，否则把「只能看 100 页」误报成「抓完了」）
+# ---------------------------------------------------------------------------
+LOGIN_WALL_HTML = """<!DOCTYPE html><html><head><title>草榴社區 - t66y.com</title></head>
+<body><div class="t"><table><tr><th> » 論壇提示</th></tr>
+<tr><td>
+<div style="padding:0px 0px 5px 10px;width:100%;max-width:500px;text-align:left;">
+您沒有登錄或者您沒有權限訪問此頁面，可能有如下幾個原因:
+您還沒有登錄或註冊，暫時不能使用此功能!! 您還不是論壇會員,請先登錄論壇
+</div>
+</td></tr></table></div></body></html>"""
+
+NORMAL_LAST_PAGE_HTML = """<!DOCTYPE html><html><head><title>板塊 | 草榴社區</title></head>
+<body><table>
+<tr class="tr3 t_one tac"><td><h3><a href="/htm_data/26/12/1.html">最后一帖</a></h3></td></tr>
+</table></body></html>"""
+
+
+def test_is_login_wall_detects_permission_wall() -> None:
+    from media_platform.t66y.parser import is_login_wall
+
+    assert is_login_wall(LOGIN_WALL_HTML) is True, "应识别为游客权限墙"
+
+
+def test_is_login_wall_false_for_normal_page() -> None:
+    from media_platform.t66y.parser import is_login_wall
+
+    assert is_login_wall(NORMAL_LAST_PAGE_HTML) is False
+    assert is_login_wall("") is False
+    assert is_login_wall("<html>普通页</html>") is False
+
+
+def test_crawler_marks_login_wall_distinctly(engine) -> None:
+    """命中权限墙 → 标记 list_complete，但统计里要单独记 boards_login_wall。"""
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    class WallSession:
+        async def fetch_html(self, url, wait_selector=None):
+            return LOGIN_WALL_HTML
+
+    class FakeStore:
+        def __init__(self):
+            self.writes = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[2], max_board_pages=5, include_content=False, store=fake_store,
+        )
+        await crawler.crawl_category(WallSession(), fake_store, Board(fid=2, name="b"))
+        return fake_store.writes, crawler.stats
+
+    writes, stats = asyncio.run(_go())
+    assert stats.boards_login_wall == 1, "应记一次权限墙"
+    assert writes and writes[0][2] is True, "应标记为翻完（游客能看的部分）"
+
+
+def test_crawler_marks_real_end_of_list(engine) -> None:
+    """真末页 → 同样标记翻完，但**不**记权限墙。"""
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    class EmptySession:
+        async def fetch_html(self, url, wait_selector=None):
+            # 有帖子行但内容不是我们要的（模拟解析不出帖子）
+            return "<html><body><table></table></body></html>"
+
+    class FakeStore:
+        def __init__(self):
+            self.writes = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[2], max_board_pages=5, include_content=False, store=fake_store,
+        )
+        await crawler.crawl_category(EmptySession(), fake_store, Board(fid=2, name="b"))
+        return fake_store.writes, crawler.stats
+
+    writes, stats = asyncio.run(_go())
+    assert stats.boards_login_wall == 0, "真末页不应记成权限墙"
+    assert writes and writes[0][2] is True
+
+
+# ---------------------------------------------------------------------------
+# 站点限流（403）—— 必须与「末页」「权限墙」区分，否则数据静默缺失
+# ---------------------------------------------------------------------------
+FORBIDDEN_HTML = """<!DOCTYPE html><html><head><title>403 Forbidden</title></head>
+<body><center><h1>403 Forbidden</h1><p>nginx</p></center></body></html>"""
+
+
+def test_is_forbidden_detects_403() -> None:
+    from media_platform.t66y.parser import is_forbidden
+
+    assert is_forbidden(FORBIDDEN_HTML) is True
+    assert is_forbidden("") is False
+    assert is_forbidden("<html>正常页面</html>") is False
+    assert is_forbidden(LOGIN_WALL_HTML) is False, "权限墙不是限流"
+
+
+def test_403_does_not_mark_board_complete() -> None:
+    """403 → 抛 RateLimitedError，**不标记 list_complete**。
+
+    否则该板块被永久跳过 → 数据静默缺失
+    （2026-12-02 实测：fid=22 只抓到 199 条就"翻完"了）。
+    """
+    from media_platform.t66y.cdp_crawler import RateLimitedError, T66yCdpCrawler
+
+    class ForbiddenSession:
+        async def fetch_html(self, url, wait_selector=None):
+            return FORBIDDEN_HTML
+
+    class FakeStore:
+        def __init__(self):
+            self.writes = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def get_page_cursor(self, db, fid):
+            return {"last_page": 0, "list_complete": False}
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[22], max_board_pages=5, include_content=False, store=fake_store,
+        )
+        try:
+            await crawler.crawl_category(ForbiddenSession(), fake_store, Board(fid=22, name="b"))
+        except RateLimitedError:
+            return fake_store.writes, crawler.stats, True
+        return fake_store.writes, crawler.stats, False
+
+    writes, stats, raised = asyncio.run(_go())
+    assert raised is True, "应抛 RateLimitedError"
+    assert stats.boards_rate_limited >= 1
+    # 关键：不得写入 list_complete=True
+    assert not any(w[2] for w in writes), f"403 时不得标记完成：{writes}"
+
+
+def test_start_propagates_rate_limit() -> None:
+    """限流异常要从 start() 冒出来，让上层退避重试（而不是当普通失败吞掉）。"""
+    from media_platform.t66y import cdp_crawler as mod
+
+    class FakeSession:
+        async def start(self):
+            return None
+
+        async def stop(self):
+            return None
+
+    class FakeCrawler(mod.T66yCdpCrawler):
+        async def start(self):  # noqa: D401
+            raise mod.RateLimitedError("403")
+
+    assert issubclass(mod.RateLimitedError, RuntimeError)

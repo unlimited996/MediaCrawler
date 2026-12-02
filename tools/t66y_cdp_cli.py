@@ -40,6 +40,9 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="每个分类最多翻几页列表")
     p.add_argument("--list-only", action="store_true",
                    help="只抓列表层，不进详情页（快很多）")
+    p.add_argument("--resume", action="store_true",
+                   help="从翻页断点续抓（t66y_cdp_category.last_page）；"
+                        "全量抓取必备：中断后从上次位置继续，不从头翻")
     p.add_argument("--headless", action="store_true", help="自启浏览器时无头运行")
     p.add_argument("--export", type=str, default="",
                    help="抓取结束后把结果导出到该 JSON 路径")
@@ -65,6 +68,7 @@ async def run(args: argparse.Namespace) -> int:
                          if args.max_board_pages is not None
                          else t66y_config.T66Y_CDP_MAX_BOARD_PAGES),
         include_content=not args.list_only and t66y_config.T66Y_CDP_INCLUDE_CONTENT,
+        resume=args.resume,
     )
     try:
         stats = await crawler.start()

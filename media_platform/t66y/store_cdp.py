@@ -120,6 +120,53 @@ class T66yCdpStore:
         ]
 
     # ------------------------------------------------------------------
+    # 翻页断点（全量抓取必备）
+    # ------------------------------------------------------------------
+    async def get_page_cursor(self, session: AsyncSession, fid: int) -> Dict[str, Any]:
+        """取某板块的翻页断点。
+
+        返回 {"last_page": 已抓到的最大页码, "list_complete": 是否已翻完}
+        """
+        row = (await session.execute(
+            select(T66yCdpCategory).where(T66yCdpCategory.fid == fid)
+        )).scalar_one_or_none()
+        if row is None:
+            return {"last_page": 0, "list_complete": False}
+        return {
+            "last_page": int(row.last_page or 0),
+            "list_complete": bool(row.list_complete),
+        }
+
+    async def set_page_cursor(
+        self,
+        session: AsyncSession,
+        fid: int,
+        *,
+        last_page: int,
+        list_complete: bool = False,
+    ) -> None:
+        """更新翻页断点。"""
+        row = (await session.execute(
+            select(T66yCdpCategory).where(T66yCdpCategory.fid == fid)
+        )).scalar_one_or_none()
+        if row is None:
+            return
+        row.last_page = int(last_page)
+        row.list_complete = bool(list_complete)
+        await session.flush()
+
+    async def list_cursors(self, session: AsyncSession) -> Dict[int, Dict[str, Any]]:
+        """所有板块的断点（用于跑批前的范围预估与恢复决策）。"""
+        rows = (await session.execute(
+            select(T66yCdpCategory.fid, T66yCdpCategory.last_page,
+                   T66yCdpCategory.list_complete)
+        )).all()
+        return {
+            int(fid): {"last_page": int(lp or 0), "list_complete": bool(lc)}
+            for fid, lp, lc in rows
+        }
+
+    # ------------------------------------------------------------------
     # 删除黑名单（删除后不再抓取）
     # ------------------------------------------------------------------
     async def is_deleted(self, session: AsyncSession, item_key: str) -> bool:

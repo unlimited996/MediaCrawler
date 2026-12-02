@@ -127,6 +127,13 @@ T66Y_CDP_MAX_CATEGORIES = _env_int("T66Y_CDP_MAX_CATEGORIES", 0)
 T66Y_CDP_MAX_ITEMS = _env_int("T66Y_CDP_MAX_ITEMS", 0)
 #: CDP 每个分类最多翻几页列表
 T66Y_CDP_MAX_BOARD_PAGES = _env_int("T66Y_CDP_MAX_BOARD_PAGES", 1)
+#: CDP 列表页之间的间隔（秒）—— **防限流的关键**。
+#: 2026-12-02 实测：连续翻页（~1.5s/页）跑满几个板块后，站点开始对
+#: 所有板块页返回 `403 Forbidden`（与是否游客无关），约半小时后恢复。
+#: 站点 robots.txt 声明 `Request-rate: 1/10`；CDP 走浏览器、行为更像真人，
+#: 但页面量一大照样触发风控，所以这里给一个保守间隔。
+#: 设为 0 = 不限速（不建议）。
+T66Y_CDP_PAGE_INTERVAL = _env_float("T66Y_CDP_PAGE_INTERVAL", 3.0)
 #: CDP 是否抓帖子正文（False = 只抓列表层）
 T66Y_CDP_INCLUDE_CONTENT = _env_bool("T66Y_CDP_INCLUDE_CONTENT", True)
 #: CDP 自启浏览器使用的独立 profile 目录（避免与其它平台的浏览器数据抢锁）
