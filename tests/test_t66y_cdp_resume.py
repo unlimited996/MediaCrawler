@@ -420,3 +420,129 @@ def test_start_propagates_rate_limit() -> None:
             raise mod.RateLimitedError("403")
 
     assert issubclass(mod.RateLimitedError, RuntimeError)
+
+
+# ---------------------------------------------------------------------------
+# 分页失效（循环分页）—— 有些板块翻多少页都是同一批帖子
+# ---------------------------------------------------------------------------
+def _thread_row(tid: int) -> str:
+    return (f'<tr class="tr3 t_one tac"><td><h3>'
+            f'<a href="/htm_data/26/12/{tid}.html">标题{tid}</a></h3></td></tr>')
+
+
+def test_repeated_page_content_stops_paging() -> None:
+    """同一批帖子连续出现 → 判定分页失效，停止翻页（不再白翻几千页）。
+
+    实测 fid=27「綜合分享區」：第 1/10/50 页返回同样 3 个 tid，
+    站点声明该板块只有 1 个主题 —— 不检测就会翻到 2500 页。
+    """
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    class LoopSession:
+        def __init__(self):
+            self.urls = []
+
+        async def fetch_html(self, url, wait_selector=None):
+            self.urls.append(url)
+            # 每页都是同样这 3 个 tid
+            return "<table>" + "".join(_thread_row(t) for t in (5877, 30611, 4222142)) + "</table>"
+
+    class FakeStore:
+        def __init__(self):
+            self.writes = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def get_page_cursor(self, db, fid):
+            return {"last_page": 0, "list_complete": False}
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        sess = LoopSession()
+        crawler = T66yCdpCrawler(
+            board_fids=[27], max_board_pages=2500, include_content=False,
+            max_page_repeat=3, store=fake_store,
+        )
+        await crawler.crawl_category(sess, fake_store, Board(fid=27, name="b"))
+        return sess.urls, fake_store.writes
+
+    urls, writes = asyncio.run(_go())
+    assert len(urls) <= 5, f"应在重复几次后停止，实际请求 {len(urls)} 页"
+    assert writes and writes[-1][2] is True, "应标记完成（该板块已无新内容）"
+
+
+def test_distinct_pages_continue_paging() -> None:
+    """每页内容都不同 → 正常继续翻页（不能误停）。"""
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    class DistinctSession:
+        def __init__(self):
+            self.urls = []
+
+        async def fetch_html(self, url, wait_selector=None):
+            self.urls.append(url)
+            page = int(url.rsplit("page=", 1)[-1])
+            rows = "".join(_thread_row(page * 100 + i) for i in range(2))
+            return "<table>" + rows + "</table>"
+
+    class FakeStore:
+        def __init__(self):
+            self.writes = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def get_page_cursor(self, db, fid):
+            return {"last_page": 0, "list_complete": False}
+
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            self.writes.append((fid, last_page, list_complete))
+
+        async def upsert_item(self, db, **kw):
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        sess = DistinctSession()
+        crawler = T66yCdpCrawler(
+            board_fids=[2], max_board_pages=6, include_content=False,
+            max_page_repeat=3, store=fake_store,
+        )
+        await crawler.crawl_category(sess, fake_store, Board(fid=2, name="b"))
+        return sess.urls, fake_store.writes
+
+    urls, writes = asyncio.run(_go())
+    assert len(urls) == 6, f"应正常翻满 6 页，实际 {len(urls)}"

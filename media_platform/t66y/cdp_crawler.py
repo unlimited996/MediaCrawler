@@ -485,6 +485,7 @@ class T66yCdpCrawler:
         include_content: bool = True,
         resume: bool = False,
         page_interval: Optional[float] = None,
+        max_page_repeat: int = 3,
         store=None,
     ) -> None:
         self.base_url = t66y_config.T66Y_BASE_URL
@@ -500,6 +501,8 @@ class T66yCdpCrawler:
         self.resume = resume
         #: 列表页之间的间隔（秒）—— 防站点限流（403）
         self.page_interval = max(0.0, float(page_interval or 0))
+        #: 同一页内容连续出现多少次就判定「分页失效」（防循环分页白翻几千页）
+        self.max_page_repeat = max(1, int(max_page_repeat or 3))
         self.stats = CdpCrawlStats()
         self._store = store
         self._session: Optional[CdpBrowserSession] = None
@@ -655,6 +658,9 @@ class T66yCdpCrawler:
             )
         start_page = int(cursor.get("last_page") or 0) + 1
         last_done = start_page - 1
+        # 已见过的页内容指纹（用于检测分页失效/循环）
+        seen_page_keys: set = set()
+        repeat_hits = 0
         # DB session **按页开**（页末 commit），不是整个板块共用一个。
         # 为什么不是板块级：长期持有一个 session 会让 SQLAlchemy 连接池
         # 一直挂着不归还，GC 时刷
@@ -717,6 +723,30 @@ class T66yCdpCrawler:
                         )
                         await db_end.commit()
                 break
+            # ---- 分页失效检测 ----
+            # 有些板块的分页是「循环」的：无论翻到第几页，返回的帖子列表都
+            # 是同一批（实测 fid=27「綜合分享區」：第 1/10/50 页都是同样 3 个 tid，
+            # 站点声明该板块只有 1 个主题）。不检测就会一路翻到 2500 页，
+            # 白白浪费几千次请求（10s 间隔下就是好几个小时）。
+            # 判据：同一组 item_key 连续出现多次 → 分页已无新内容。
+            page_keys = tuple(str(i.tid) for i in items)
+            if page_keys in seen_page_keys:
+                repeat_hits += 1
+                if repeat_hits >= self.max_page_repeat:
+                    utils.logger.info(
+                        f"[t66y-cdp] fid={board.fid} 第 {page_no} 页内容与前面重复"
+                        f"（连续 {repeat_hits} 次，{len(page_keys)} 帖），判定分页已无新内容，停止"
+                    )
+                    async with store.session() as db_end:
+                        if db_end is not None:
+                            await store.set_page_cursor(
+                                db_end, board.fid, last_page=last_done, list_complete=True
+                            )
+                            await db_end.commit()
+                    break
+            else:
+                repeat_hits = 0
+            seen_page_keys.add(page_keys)
             # 本页数据落库：页级 session，用完即归还
             async with store.session() as db:
                 for item in items:
