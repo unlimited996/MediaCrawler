@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ChevronDown, ChevronRight, ExternalLink, FolderTree, Loader2, Magnet, Play, RefreshCw,
-  ScrollText, Search, Trash2, X,
+  ChevronDown, ChevronRight, ExternalLink, FolderTree, Image as ImageIcon, Loader2, Magnet,
+  Play, RefreshCw, ScrollText, Search, Trash2, X,
 } from 'lucide-react'
 import { t66yCdpApi } from '@/lib/api'
 import type {
@@ -161,6 +161,32 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
                       className="rounded border border-cyber-neon-pink/30 bg-cyber-neon-pink/10 px-1.5 py-0.5 text-[10px] font-mono text-cyber-neon-pink">
                       #{t}
                     </span>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {(d.image_urls || []).length > 0 && (
+              <section>
+                <div className="mb-1 flex items-center gap-1 text-[11px] font-mono text-cyber-text-muted">
+                  <ImageIcon className="h-3.5 w-3.5" /> 图片
+                  <span className="text-cyber-neon-cyan">（{(d.image_urls || []).length}）</span>
+                </div>
+                <div className="grid grid-cols-4 gap-1">
+                  {(d.image_urls || []).map((u, i) => (
+                    <a key={i}
+                       href={u}
+                       target="_blank"
+                       rel="noreferrer"
+                       title={u}
+                       className="block overflow-hidden rounded border border-cyber-border-subtle bg-cyber-bg-base/70 hover:border-cyber-neon-cyan"
+                    >
+                      <img src={u}
+                           alt={`图片 ${i + 1}`}
+                           loading="lazy"
+                           referrerPolicy="no-referrer"
+                           className="h-16 w-full object-cover" />
+                    </a>
                   ))}
                 </div>
               </section>

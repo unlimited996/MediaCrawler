@@ -36,8 +36,16 @@ import httpx
 from tools import utils
 
 #: 正文里 rmdown 链接的形态。
-#: hash 实测是 40 位 hex（sha1），但站点也用过其它长度的十六进制串，
-#: 这里放宽到 8~64 位十六进制，兼容历史/变体链接。
+#: ⚠️ hash 实测是 **43 位**，不是 40 位！形如
+#:   ``26356a7150c09dbab2880c28aed7b3dc43aa3393f83``
+#: 其中**前 3 位是前缀，后 40 位才是 btih**（40 位 hex = SHA1）。
+#: 实证（2026-12-05，tid=7536055）：
+#:   用这个 43 位 hash 走本模块解析出的 magnet 里 ``btih:`` 的值
+#:   = ``56a7150c09dbab2880c28aed7b3dc43aa3393f83``
+#:   = 该 hash 的**后 40 位**（公共后缀长度实测 40）。
+#: 所以只想要 btih 的话，**直接取后 40 位拼 magnet 即可，零额外请求**；
+#: 本模块的价值是额外拿到 ``dn=``（文件名）与 tracker 列表。
+#: 正则放宽到 8~64 位十六进制，兼容历史/变体链接。
 RMDOWN_LINK_RE = re.compile(
     r"https?://(?:www\.)?rmdown\.com/link\.php\?hash=([0-9a-fA-F]{8,64})", re.I
 )

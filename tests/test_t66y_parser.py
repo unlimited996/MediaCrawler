@@ -369,3 +369,54 @@ def test_decide_duplicate_within_same_round() -> None:
     action, reason = c._decide(_item(77, 5000), 0, 0, 0, 0, set())
     assert action == "duplicate"
     assert reason == REASON_DUPLICATE
+
+
+# ---------------------------------------------------------------------------
+# rmdown 形态的磁力（正文里没有 magnet URI，只有 rmdown 跳转链接）
+# ---------------------------------------------------------------------------
+def test_extract_magnets_from_rmdown_link() -> None:
+    """rmdown 链接 → 取 hash 后 40 位当 btih。
+
+    实测（2026-12-05，草榴 tid=7536055）：
+      详情页 ``magnet:`` 出现 0 次，只有
+      ``<a id="rmlink" href="https://www.rmdown.com/link.php?hash=26356a7150c09dbab2880c28aed7b3dc43aa3393f83">``
+      这个 hash 是 **43 位**（3 位前缀 + 40 位 btih）。
+    用它请求 rmdown 的 download.php 拿回的 magnet 里，btih 与其后 40 位
+    **完全一致**（公共后缀长度实测 40）→ 所以直接取后 40 位即可，
+    零额外请求。
+    """
+    from media_platform.t66y.parser import extract_magnets
+
+    html = (
+        '<a class="sgreen" id="rmlink" '
+        'href="https://www.rmdown.com/link.php?hash=26356a7150c09dbab2880c28aed7b3dc43aa3393f83">'
+        "https://www.rmdown.com/link.php?hash=26356a7150c09dbab2880c28aed7b3dc43aa3393f83</a>"
+    )
+    out = extract_magnets(html)
+    assert len(out) == 1, out
+    assert out[0] == "magnet:?xt=urn:btih:56A7150C09DBAB2880C28AED7B3DC43AA3393F83", out[0]
+    # 必须是 40 位 btih
+    assert out[0].split("btih:")[1] == "56A7150C09DBAB2880C28AED7B3DC43AA3393F83"
+    assert len(out[0].split("btih:")[1]) == 40
+
+
+def test_extract_magnets_rmdown_and_direct_dedup() -> None:
+    """同一帖既有 magnet URI 又有 rmdown 链接 → 按 btih 去重，不重复。"""
+    from media_platform.t66y.parser import extract_magnets
+
+    btih = "56A7150C09DBAB2880C28AED7B3DC43AA3393F83"
+    html = (
+        f"magnet:?xt=urn:btih:{btih}&dn=abc "
+        "<a id=\"rmlink\" href=\"https://www.rmdown.com/link.php?hash=26356a7150c09dbab2880c28aed7b3dc43aa3393f83\">x</a>"
+    )
+    out = extract_magnets(html)
+    assert len(out) == 1, f"应去重成 1 条：{out}"
+    assert "dn=abc" in out[0]
+
+
+def test_extract_magnets_ignores_short_rmdown_hash() -> None:
+    """短 hash（不是 40 位 btih）不应产出磁力。"""
+    from media_platform.t66y.parser import extract_magnets
+
+    html = '<a href="https://www.rmdown.com/link.php?hash=abc123">x</a>'
+    assert extract_magnets(html) == []

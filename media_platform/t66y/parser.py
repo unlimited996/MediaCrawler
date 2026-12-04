@@ -197,6 +197,18 @@ _CHROME_URL_MARKERS = (
     "static.t66y",
 )
 _MAGNET_RE = re.compile(r"magnet:\?xt=urn:btih:([0-9a-fA-F]{16,64})([^\s\"'<>]*)", re.I)
+#: rmdown 跳转链接里的 hash。
+#: ⚠️ 它**不是** 40 位 btih —— 实测是 43 位，形如
+#:   ``26356a7150c09dbab2880c28aed7b3dc43aa3393f83``
+#: 其中**后 40 位才是 btih**（前缀 3 位是站点/rmdown 自带的编码）。
+#: 实证：拿它请求 rmdown 的
+#:   ``download.php?action=magnet&ref=<43位>&reff=<reff>``
+#: 返回的 magnet 里 ``btih:`` 后的值与 ref 的**后 40 位完全一致**
+#: （公共后缀长度实测 = 40）。
+#: 所以这里直接取后 40 位当 btih 用 —— **零额外请求**，不必再打扰 rmdown。
+_RMDOWN_HASH_RE = re.compile(
+    r"link\.php\?hash=([0-9a-fA-F]{40,64})\b", re.I
+)
 
 
 def _img_attrs(tag: str) -> Dict[str, str]:
@@ -234,7 +246,24 @@ def extract_images(fragment: str, base_url: str = "") -> List[str]:
 def extract_magnets(fragment: str) -> List[str]:
     """提取磁力链接（按 btih 哈希去重）。
 
-    站点的磁力同时出现在 a[href]（站点跳转地址，末尾常带残缺参数 `&z`）
+    站点的磁力有**两种形态**，都要认：
+
+    1. 正文里直接写 ``magnet:?xt=urn:btih:<hash>``；
+    2. **rmdown 链接**：``<a id="rmlink" href="https://www.rmdown.com/link.php?hash=<43位hex>">``。
+       这种帖子正文里**没有** magnet URI，只有这个跳转链接 ——
+       实测 fid=5「動漫原創區」2026-12-02 的帖子
+       （tid=7536055，正文 454 字 + 12 张图）就是这种：
+       ``magnet:`` 在整页出现 0 次，只有 rmdown 链接。
+
+    rmdown 的 hash **不是** 40 位 btih，而是 **43 位 = 3 位前缀 + 40 位 btih**
+    （实测见 _RMDOWN_HASH_RE 注释；也可用 media_platform/t66y/rmdown.py
+    的 RmdownParser 走完整链路验证 —— 它解析出的 magnet 里 btih 与
+    这里取的后 40 位完全一致）。
+    所以这里直接拼 magnet 即可，**不必再请求 rmdown** ——
+    省两次外部请求，也避开 rmdown 自身的风控。
+    （需要 ``dn=`` 文件名与 tracker 列表时才值得走 rmdown 完整解析。）
+
+    另：站点的磁力同时出现在 a[href]（站点跳转地址，末尾常带残缺参数 `&z`）
     和 a 的文字里（干净版）。这里只保留 `key=value` 形式的参数，
     丢掉 `&z` 这类残缺参数，两种写法就会收敛成同一条链接。
     """
@@ -262,6 +291,16 @@ def extract_magnets(fragment: str) -> List[str]:
             continue
         seen.add(digest)
         links.append(link)
+
+    # rmdown 链接里的 hash → 取**后 40 位**当 btih
+    # （实测 ref 是 43 位 = 3 位前缀 + 40 位 btih，见 _RMDOWN_HASH_RE 注释）
+    for m in _RMDOWN_HASH_RE.finditer(fragment or ""):
+        raw = m.group(1)
+        digest = raw[-40:].upper()
+        if len(digest) < 40 or digest in seen:
+            continue
+        seen.add(digest)
+        links.append(f"magnet:?xt=urn:btih:{digest}")
     return links
 
 

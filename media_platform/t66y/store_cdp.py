@@ -314,7 +314,14 @@ class T66yCdpStore:
             row.published_ts = published_ts
             row.published_at = datetime.fromtimestamp(published_ts)
         row.crawled_at = crawled_at or datetime.now()
-        row.raw_json = raw_json
+        # 只在**有值**时更新 raw_json：
+        #   * 传 None 时若无条件赋值，SQLAlchemy 的 JSON 列会写成 JSON `null`
+        #     （字符串 "null"），不是 SQL NULL —— 于是
+        #     `where raw_json is not null` 会把 12 万条空行全匹配上，
+        #     统计「有多少条磁力」彻底失真（实测过）；
+        #   * 磁力只会新增不会消失，重抓没拿到磁力时更不该覆盖掉旧的。
+        if raw_json:
+            row.raw_json = raw_json
         row.updated_at = datetime.now()
         await session.flush()
         return is_new
