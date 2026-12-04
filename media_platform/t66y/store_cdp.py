@@ -319,6 +319,62 @@ class T66yCdpStore:
         await session.flush()
         return is_new
 
+    async def pending_content_items(
+        self,
+        session: AsyncSession,
+        *,
+        limit: int = 200,
+        newest_first: bool = True,
+        category_fids: Optional[Sequence[int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """取**还没抓正文**的帖子（详情层补采用）。
+
+        判据用 `content_text IS NULL` —— 天然幂等：抓到正文后这行就不再被选中，
+        所以中断后重跑自动从断点继续，不用额外的进度表。
+
+        ``newest_first=True`` 时按发帖时间倒序（先补近期高价值内容）。
+        """
+        cond = T66yCdpItem.content_text.is_(None)
+        if category_fids:
+            cond = cond & T66yCdpItem.category_fid.in_(list(category_fids))
+        order = (
+            T66yCdpItem.published_ts.desc()
+            if newest_first else T66yCdpItem.published_ts.asc()
+        )
+        rows = (await session.execute(
+            select(
+                T66yCdpItem.item_key,
+                T66yCdpItem.category_fid,
+                T66yCdpItem.category_name,
+                T66yCdpItem.cate_id,
+                T66yCdpItem.cate_name,
+                T66yCdpItem.title,
+                T66yCdpItem.author,
+                T66yCdpItem.source_url,
+                T66yCdpItem.board_url,
+                T66yCdpItem.reply_count,
+                T66yCdpItem.like_count,
+                T66yCdpItem.published_ts,
+            ).where(cond).order_by(order).limit(limit)
+        )).all()
+        return [
+            {
+                "item_key": r[0],
+                "category_fid": r[1],
+                "category_name": r[2] or "",
+                "cate_id": r[3] or 0,
+                "cate_name": r[4] or "",
+                "title": r[5] or "",
+                "author": r[6] or "",
+                "source_url": r[7] or "",
+                "board_url": r[8] or "",
+                "reply_count": r[9] or 0,
+                "like_count": r[10] or 0,
+                "published_ts": r[11] or 0,
+            }
+            for r in rows
+        ]
+
     async def query_items(
         self,
         session: AsyncSession,

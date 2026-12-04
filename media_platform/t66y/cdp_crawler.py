@@ -340,7 +340,8 @@ class CdpBrowserSession:
             "     若浏览器拒绝连接，本程序会自动改用自己拉起的浏览器实例（--remote-debugging-port）"
         )
 
-    async def fetch_html(self, url: str, *, wait_selector: str = "") -> str:
+    async def fetch_html(self, url: str, *, wait_selector: str = "",
+                         isolated: bool = False) -> str:
         """打开 URL 并返回渲染后的 HTML。
 
         年龄门禁：站点对未声明年龄的访问返回 nginx 欢迎页 + JS 挑战脚本。
@@ -350,23 +351,52 @@ class CdpBrowserSession:
         标签页复用：原来每次都 new_page() + close()，实测 new_page 约 1.1s
         —— 全量抓取要翻几万页，这部分是纯开销。现在复用同一个标签页，
         出错时丢弃重建（页面崩了/被关掉都能自愈）。
+
+        ``isolated=True``：本次请求**独占**一个新标签页（用完关闭）。
+        并发抓详情页时必须开这个 —— 否则多个协程共用同一个复用标签页，
+        彼此的导航会互相打断（`net::ERR_ABORTED` /
+        "Navigation ... is interrupted by another navigation"）。
         """
         if self.context is None:
             raise RuntimeError("浏览器会话未启动")
         await self._ensure_age_gate()
-        page = await self._get_page()
-        try:
-            html = await self._load(page, url, wait_selector)
-            if is_age_gate(html):
-                # 挑战脚本可能需要时间执行，等它跑完再刷新一次
-                utils.logger.info(f"[t66y-cdp] 命中年龄门禁，等待 JS 挑战后重试：{url}")
-                await page.wait_for_timeout(3000)
+        # 页面被关掉（Target page/context/browser has been closed）是**瞬时**故障：
+        # 复用标签页时偶发（别的标签页被关、CDP 重连等）。
+        # 丢弃重建后重试一次即可自愈，不必让整条帖子失败。
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            if isolated:
+                # 独占标签页：并发时各协程互不干扰（用完即关）
+                page = await self.context.new_page()
+            else:
+                page = await self._get_page()
+            try:
                 html = await self._load(page, url, wait_selector)
-            return html
-        except Exception:
-            # 标签页可能已崩/被关：丢弃，下次重新开
-            await self._drop_page()
-            raise
+                if is_age_gate(html):
+                    # 挑战脚本可能需要时间执行，等它跑完再刷新一次
+                    utils.logger.info(f"[t66y-cdp] 命中年龄门禁，等待 JS 挑战后重试：{url}")
+                    await page.wait_for_timeout(3000)
+                    html = await self._load(page, url, wait_selector)
+                return html
+            except Exception as e:  # noqa: BLE001
+                last_exc = e
+                if not isolated:
+                    # 标签页可能已崩/被关：丢弃，下次重新开
+                    await self._drop_page()
+                if attempt == 0 and not isinstance(e, RateLimitedError):
+                    utils.logger.info(
+                        f"[t66y-cdp] 页面异常，重建标签页后重试一次：{e}"
+                    )
+                    continue
+                raise
+            finally:
+                if isolated:
+                    try:
+                        if not page.is_closed():
+                            await page.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+        raise last_exc if last_exc else RuntimeError("fetch_html 失败")
 
     async def _get_page(self):
         """取可复用的标签页（不存在则新建）。"""
@@ -536,6 +566,154 @@ class T66yCdpCrawler:
             await session.stop()
         utils.logger.info(f"[t66y-cdp] 本轮结束：{self.stats.to_dict()}")
         return self.stats
+
+    async def enrich_missing_content(
+        self,
+        session: CdpBrowserSession,
+        store,
+        *,
+        batch: int = 100,
+        max_items: int = 0,
+        newest_first: bool = True,
+        category_fids: Optional[Sequence[int]] = None,
+        progress_cb=None,
+        concurrency: int = 1,
+    ) -> int:
+        """详情层补采：给**已入库但还没有正文**的帖子补详情页内容。
+
+        为什么需要单独一层：
+          * 列表层抓取只解析列表页 —— 有标题/作者/时间/回复数，但
+            **正文、图片、标签、磁力链接都在详情页**，列表层拿不到；
+          * 站点实测：详情页正文 HTML 里**直接就能提取 magnet: URI**
+            （`magnet:?xt=urn:btih:...`），不需要额外的 rmdown 解析 ——
+            一次详情页导航同时拿到正文 + 磁力 + 图片 + 标签。
+
+        断点：判据是 `content_text IS NULL`，抓到正文后自动不再被选中，
+        中断后重跑即从断点继续（无需额外进度表）。
+
+        返回本次成功补采的条数。
+        """
+        done = 0
+        # 本次最多补采多少条（0 = 不限）。用独立的 max_items，
+        # 不复用 max_items_per_category（那是列表层「每板块上限」语义）。
+        limit = max_items or 0
+        workers = max(1, int(concurrency or 1))
+
+        async def _one(rec: Dict[str, Any]) -> Tuple[int, Optional[Exception]]:
+            board = Board(
+                fid=rec["category_fid"],
+                name=rec["category_name"],
+                cate_id=rec["cate_id"],
+                cate_name=rec["cate_name"],
+            )
+            item = ThreadItem(
+                tid=int(rec["item_key"]),
+                title=rec["title"],
+                url=rec["source_url"],
+                board_fid=rec["category_fid"],
+                board_name=rec["category_name"],
+                author=rec["author"],
+                reply_count=rec["reply_count"],
+                like_count=rec["like_count"],
+                publish_ts=rec["published_ts"],
+            )
+            try:
+                # isolated=True：并发时每条帖子独占一个标签页 ——
+                # 否则多个协程共用同一个复用标签页，导航会互相打断
+                # （net::ERR_ABORTED / "interrupted by another navigation"）。
+                await self._crawl_item(session, store, board, item,
+                                       isolated=(workers > 1))
+                return 1, None
+            except RateLimitedError as e:
+                return 0, e
+            except Exception as e:  # noqa: BLE001
+                self.stats.items_failed += 1
+                utils.logger.warning(
+                    f"[t66y-cdp] 详情补采失败 tid={rec['item_key']}：{e}"
+                )
+                return 0, e
+
+        while True:
+            if limit and done >= limit:
+                break
+            async with store.session() as db:
+                if db is None:
+                    break
+                pending = await store.pending_content_items(
+                    db, limit=batch, newest_first=newest_first,
+                    category_fids=category_fids,
+                )
+            if not pending:
+                break
+            if limit and done + len(pending) > limit:
+                pending = pending[: max(0, limit - done)]
+
+            self.stats.items_found += len(pending)
+            if workers == 1:
+                for rec in pending:
+                    if limit and done >= limit:
+                        return done
+                    if self.page_interval:
+                        await asyncio.sleep(self.page_interval)
+                    ok, exc = await _one(rec)
+                    if isinstance(exc, RateLimitedError):
+                        raise exc
+                    done += ok
+                    if progress_cb:
+                        progress_cb(done, rec)
+            else:
+                # 并发：分片给 workers 个协程，每个协程串行自己的分片
+                shards: List[List[Dict[str, Any]]] = [[] for _ in range(workers)]
+                for i, rec in enumerate(pending):
+                    shards[i % workers].append(rec)
+                results = await asyncio.gather(*[
+                    self._shard_worker(session, store, shard, self.page_interval)
+                    for shard in shards if shard
+                ])
+                for shard_done, shard_exc in results:
+                    done += shard_done
+                    if isinstance(shard_exc, RateLimitedError):
+                        raise shard_exc
+                if progress_cb:
+                    progress_cb(done, pending[-1])
+        return done
+
+    async def _shard_worker(
+        self, session: CdpBrowserSession, store, shard, page_interval: float
+    ) -> Tuple[int, Optional[Exception]]:
+        """并发补采的一个分片（串行处理自己那批）。"""
+        done = 0
+        for rec in shard:
+            if page_interval:
+                await asyncio.sleep(page_interval)
+            board = Board(
+                fid=rec["category_fid"],
+                name=rec["category_name"],
+                cate_id=rec["cate_id"],
+                cate_name=rec["cate_name"],
+            )
+            item = ThreadItem(
+                tid=int(rec["item_key"]),
+                title=rec["title"],
+                url=rec["source_url"],
+                board_fid=rec["category_fid"],
+                board_name=rec["category_name"],
+                author=rec["author"],
+                reply_count=rec["reply_count"],
+                like_count=rec["like_count"],
+                publish_ts=rec["published_ts"],
+            )
+            try:
+                await self._crawl_item(session, store, board, item, isolated=True)
+                done += 1
+            except RateLimitedError as e:
+                return done, e
+            except Exception as e:  # noqa: BLE001
+                self.stats.items_failed += 1
+                utils.logger.warning(
+                    f"[t66y-cdp] 详情补采失败 tid={rec['item_key']}：{e}"
+                )
+        return done, None
 
     async def crawl_boards(self, session: CdpBrowserSession, store) -> CdpCrawlStats:
         """用**已有 session** 跑一轮（不建也不销 session）。
@@ -786,7 +964,7 @@ class T66yCdpCrawler:
 
     async def _crawl_item(
         self, session: CdpBrowserSession, store, board: Board, item: ThreadItem,
-        db=None,
+        db=None, isolated: bool = False,
     ) -> None:
         """抓单条：详情页正文 → 落库（去重）。
 
@@ -796,6 +974,7 @@ class T66yCdpCrawler:
         content_html = ""
         summary = ""
         image_urls: List[str] = []
+        magnet_links: List[str] = []
         published_ts = item.publish_ts
         author = item.author
         source_url = item.url or f"{self.base_url}/read.php?tid={item.tid}"
@@ -803,7 +982,7 @@ class T66yCdpCrawler:
         if self.include_content:
             detail: Optional[ThreadDetail] = None
             html = await session.fetch_html(
-                source_url, wait_selector="div.tpc_content"
+                source_url, wait_selector="div.tpc_content", isolated=isolated
             )
             self.stats.pages_opened += 1
             detail = parse_thread_page(html, source_url, item.tid)
@@ -814,23 +993,36 @@ class T66yCdpCrawler:
                 image_urls = topic.image_urls
                 published_ts = topic.publish_ts or published_ts
                 author = topic.author or author
+            # 磁力链接：详情页正文 HTML 里**直接就有** magnet: URI
+            # （`magnet:?xt=urn:btih:...`），不需要额外的 rmdown 解析。
+            magnet_links = list(detail.magnet_links or [])
             summary = strip_tags(content_text)[:200]
+
+        raw_json = None
+        # 只在**真有磁力**时才写 raw_json —— 否则给无磁力的帖子也塞一个
+        # `{"magnet_links": []}`，既浪费存储，又让「已有磁力」的统计失真
+        # （实测会把 200 条无磁力帖算成有磁力）。
+        if magnet_links:
+            raw_json = {"magnet_links": magnet_links}
 
         if db is not None:
             await self._save_item(db, store, board, item, content_text, content_html,
-                                 summary, image_urls, published_ts, author, source_url)
+                                 summary, image_urls, published_ts, author, source_url,
+                                 raw_json)
             return
 
         async with store.session() as own_db:
             if own_db is None:
                 return
             await self._save_item(own_db, store, board, item, content_text, content_html,
-                                  summary, image_urls, published_ts, author, source_url)
+                                  summary, image_urls, published_ts, author, source_url,
+                                  raw_json)
 
     async def _save_item(
         self, db, store, board: Board, item: ThreadItem,
         content_text: str, content_html: str, summary: str,
         image_urls: List[str], published_ts: int, author: str, source_url: str,
+        raw_json: Optional[Dict[str, Any]] = None,
     ) -> None:
         """把一条帖子落库（去重）。"""
         is_new = await store.upsert_item(
@@ -854,6 +1046,7 @@ class T66yCdpCrawler:
             source_site=self.base_url,
             published_ts=published_ts,
             crawled_at=datetime.now(),
+            raw_json=raw_json,
         )
         if is_new:
             self.stats.items_new += 1
