@@ -390,7 +390,7 @@ class T66yCdpStore:
                 T66yCdpItem.reply_count,
                 T66yCdpItem.like_count,
                 T66yCdpItem.published_ts,
-            ).where(cond).order_by(order).limit(limit)
+            ).where(cond).order_by(*order).limit(limit)
         )).all()
         return [
             {

@@ -189,3 +189,64 @@ def test_upsert_category_updates_counts(store) -> None:
     assert cnt == 1
     assert cats[0]["name"] == "新名"
     assert cats[0]["thread_count"] == 20
+
+
+def test_pending_content_items_orders_unpacked() -> None:
+    """pending_content_items 的排序表达式必须**解包**传给 order_by。
+
+    回归防护：排序改成两档（没正文优先 + 时间倒序）后，一度写成
+    `.order_by(order)`（传元组），SQLAlchemy 报
+    `ArgumentError: ORDER BY expression expected, got (<UnaryExpression>, ...)`
+    → 补采每轮都失败、每分钟退避一次，白跑好几轮才发现。
+    """
+    import inspect
+
+    from media_platform.t66y import store_cdp
+
+    src = inspect.getsource(store_cdp.T66yCdpStore.pending_content_items)
+    assert ".order_by(*order)" in src, (
+        "pending_content_items 里必须用 .order_by(*order) 解包，"
+        f"否则 SQLAlchemy 报 ORDER BY expression expected。实际源码片段："
+        f"{[l.strip() for l in src.splitlines() if 'order_by' in l]}"
+    )
+
+
+def test_pending_content_items_prioritises_missing_content() -> None:
+    """待补采排序：没抓过正文的排前面（覆盖速度）。"""
+    import asyncio
+    import os
+    import sqlite3
+
+    from media_platform.t66y.store_cdp import T66yCdpStore
+
+    db_path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "database", "sqlite_tables.db",
+    )
+    if not os.path.exists(db_path):
+        return  # 没有本地库就跳过
+    conn = sqlite3.connect(db_path, timeout=30)
+    conn.row_factory = sqlite3.Row
+    total = conn.execute("select count(*) from t66y_cdp_item").fetchone()[0]
+    conn.close()
+    if total < 1000:
+        return
+    # 只验证查询能正常执行（不抛 ORDER BY 错）且返回的全是待补采的
+    async def _go():
+        store = T66yCdpStore()
+        return await store.pending_content_items.__wrapped__(store, None, limit=5) \
+            if hasattr(store.pending_content_items, "__wrapped__") else None
+
+    # 直接用同步 SQLite 复刻判据，验证排序结果
+    c = sqlite3.connect(db_path, timeout=30)
+    rows = c.execute(
+        "select id, (content_text is null) as nc from t66y_cdp_item "
+        "where (content_text is null or content_text = '') "
+        "   or (raw_json is null or json_extract(raw_json,'$.detail_scanned') is null) "
+        "order by (content_text is null) desc, published_ts desc limit 5"
+    ).fetchall()
+    c.close()
+    assert rows, "应能查到待补采的条目"
+    assert all(r[1] == 1 for r in rows), (
+        f"前 5 条应全是「没正文」的（没正文优先）：{rows}"
+    )

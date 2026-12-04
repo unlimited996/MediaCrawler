@@ -127,8 +127,15 @@ class Repo:
         if self.use_pg:
             import psycopg
 
-            self._pg_conn = await psycopg.AsyncConnection.connect(**_pg_dsn())
-            await self._pg_conn.set_autocommit(True)
+            # ⚠️ 必须用**同步** psycopg：psycopg 的 async 模式依赖
+            # SelectorEventLoop，而 Windows 默认是 ProactorEventLoop，
+            # 会直接报
+            #   "Psycopg cannot use the 'ProactorEventLoop' to run in async mode"
+            # 同步调用放进 asyncio.to_thread 里执行，event loop 不会被阻塞。
+            self._pg_conn = await asyncio.to_thread(
+                psycopg.connect, **_pg_dsn()
+            )
+            self._pg_conn.autocommit = True
         else:
             self.conn = sqlite3.connect(
                 os.path.join(ROOT, "database", "sqlite_tables.db"), timeout=30
@@ -137,7 +144,7 @@ class Repo:
 
     async def __aexit__(self, *a):
         if self._pg_conn is not None:
-            await self._pg_conn.close()
+            await asyncio.to_thread(self._pg_conn.close)
         if self.conn is not None:
             self.conn.close()
 
@@ -163,21 +170,24 @@ class Repo:
         if self.use_pg:
             import psycopg
 
-            async with self._pg_conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    SELECT id, item_key, image_urls, raw_json
-                    FROM t66y_cdp_item
-                    WHERE image_urls IS NOT NULL
-                      AND jsonb_array_length(image_urls) > 0
-                      AND (raw_json IS NULL
-                           OR NOT (raw_json->'s3_images') ? (image_urls->>0))
-                    ORDER BY id
-                    LIMIT %s
-                    """,
-                    (limit,),
-                )
-                rows = await cur.fetchall()
+            def _q():
+                with self._pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        SELECT id, item_key, image_urls, raw_json
+                        FROM t66y_cdp_item
+                        WHERE image_urls IS NOT NULL
+                          AND jsonb_array_length(image_urls) > 0
+                          AND (raw_json IS NULL
+                               OR NOT (raw_json->'s3_images') ? (image_urls->>0))
+                        ORDER BY id
+                        LIMIT %s
+                        """,
+                        (limit,),
+                    )
+                    return cur.fetchall()
+
+            rows = await asyncio.to_thread(_q)
         else:
             rows = self.conn.execute(
                 "SELECT id, item_key, image_urls, raw_json FROM t66y_cdp_item "
@@ -212,22 +222,25 @@ class Repo:
     async def save_s3_map(self, item_id: int, s3_map: Dict[str, str]) -> None:
         """把 {原URL: S3相对路径} 合并进 raw_json.s3_images。"""
         if self.use_pg:
-            import psycopg
+            import json as _json
 
-            async with self._pg_conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    UPDATE t66y_cdp_item
-                    SET raw_json = jsonb_set(
-                        COALESCE(raw_json, '{}'::jsonb),
-                        '{s3_images}',
-                        COALESCE(raw_json->'s3_images', '{}'::jsonb) || %s::jsonb,
-                        true
+            def _u():
+                with self._pg_conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE t66y_cdp_item
+                        SET raw_json = jsonb_set(
+                            COALESCE(raw_json, '{}'::jsonb),
+                            '{s3_images}',
+                            COALESCE(raw_json->'s3_images', '{}'::jsonb) || %s::jsonb,
+                            true
+                        )
+                        WHERE id = %s
+                        """,
+                        (_json.dumps(s3_map), item_id),
                     )
-                    WHERE id = %s
-                    """,
-                    (__import__("json").dumps(s3_map), item_id),
-                )
+
+            await asyncio.to_thread(_u)
         else:
             import json
 
