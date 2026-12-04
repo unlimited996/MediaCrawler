@@ -546,3 +546,109 @@ def test_distinct_pages_continue_paging() -> None:
 
     urls, writes = asyncio.run(_go())
     assert len(urls) == 6, f"应正常翻满 6 页，实际 {len(urls)}"
+
+
+def test_detail_403_raises_rate_limited_not_silent_empty() -> None:
+    """详情页 403 → 必须抛 RateLimitedError，**不能**静默落库空正文。
+
+    落库空正文 = content_text=''，而断点判据是 `content_text IS NULL`
+    → 这一条会被当成「已补采」而永远不再重试 → 数据静默丢失。
+    """
+    from media_platform.t66y.cdp_crawler import RateLimitedError, T66yCdpCrawler
+    from media_platform.t66y.field import ThreadItem
+
+    class ForbiddenDetailSession:
+        async def fetch_html(self, url, wait_selector=None, isolated=False):
+            return FORBIDDEN_HTML
+
+    class FakeStore:
+        def __init__(self):
+            self.saved = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def upsert_item(self, db, **kw):
+            self.saved.append(kw)
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[15], include_content=True, store=fake_store,
+        )
+        item = ThreadItem(tid=12345, title="t", url="https://x/1.html")
+        try:
+            await crawler._crawl_item(ForbiddenDetailSession(), fake_store,
+                                     Board(fid=15, name="b"), item)
+        except RateLimitedError:
+            return fake_store.saved, True
+        return fake_store.saved, False
+
+    saved, raised = asyncio.run(_go())
+    assert raised is True, "403 必须抛 RateLimitedError"
+    assert saved == [], f"403 时不得落库（会写成空正文、永久丢数据）：{saved}"
+
+
+def test_detail_empty_content_does_not_write_row() -> None:
+    """详情页能打开但解析不到正文 → 抛 ContentParseError，不落库（保持待重试）。"""
+    from media_platform.t66y.cdp_crawler import ContentParseError, T66yCdpCrawler
+    from media_platform.t66y.field import ThreadItem
+
+    class EmptyDetailSession:
+        async def fetch_html(self, url, wait_selector=None, isolated=False):
+            return "<html><body><div>没有任何帖子内容</div></body></html>"
+
+    class FakeStore:
+        def __init__(self):
+            self.saved = []
+
+        def session(self):
+            class Ctx:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *a):
+                    return False
+
+                async def commit(self):
+                    return None
+
+            return Ctx()
+
+        async def deleted_keys(self, db):
+            return set()
+
+        async def upsert_item(self, db, **kw):
+            self.saved.append(kw)
+            return True
+
+    async def _go():
+        fake_store = FakeStore()
+        crawler = T66yCdpCrawler(
+            board_fids=[15], include_content=True, store=fake_store,
+        )
+        item = ThreadItem(tid=12345, title="t", url="https://x/1.html")
+        try:
+            await crawler._crawl_item(EmptyDetailSession(), fake_store,
+                                     Board(fid=15, name="b"), item)
+        except ContentParseError:
+            return fake_store.saved, True
+        return fake_store.saved, False
+
+    saved, raised = asyncio.run(_go())
+    assert raised is True, "解析不到正文应抛 ContentParseError"
+    assert saved == [], f"不得落库空正文：{saved}"

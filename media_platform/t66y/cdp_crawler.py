@@ -423,9 +423,14 @@ class CdpBrowserSession:
 
     async def _load(self, page, url: str, wait_selector: str) -> str:
         """导航 + 等待渲染 + 取 DOM。"""
-        await page.goto(
+        resp = await page.goto(
             url, timeout=int(self.nav_timeout * 1000), wait_until="domcontentloaded"
         )
+        # 站点限流时返回 403（nginx 拦截页）。这时**不要**等选择器 ——
+        # 403 页里根本没有帖子行，等满 8 秒纯属浪费。
+        # 直接把 HTML 交回去，让上层识别 403 并退避重试。
+        if resp is not None and getattr(resp, "status", 0) == 403:
+            return await page.content()
         if wait_selector:
             try:
                 await page.wait_for_selector(wait_selector, timeout=8000)
@@ -499,6 +504,14 @@ class RateLimitedError(RuntimeError):
     2026-12-02 实测：连续翻页过快后站点对所有板块页返回 403，
     约半小时后自动恢复 —— 是**临时**限流，不是永久封禁。
     所以遇到它必须：中断当前板块、**不标记完成**、退避后重试。
+    """
+
+
+class ContentParseError(RuntimeError):
+    """详情页解析不到正文。
+
+    抛它而不是落库空正文：断点判据是 `content_text IS NULL`，
+    落空就等于把这一条标记成「已补采」、永远不再重试 → 数据静默缺失。
     """
 
 
@@ -658,6 +671,11 @@ class T66yCdpCrawler:
                     ok, exc = await _one(rec)
                     if isinstance(exc, RateLimitedError):
                         raise exc
+                    if isinstance(exc, ContentParseError):
+                        utils.logger.warning(
+                            f"[t66y-cdp] 详情补采解析失败（保留待重试）"
+                            f"tid={rec.get('item_key')}：{exc}"
+                        )
                     done += ok
                     if progress_cb:
                         progress_cb(done, rec)
@@ -708,6 +726,13 @@ class T66yCdpCrawler:
                 done += 1
             except RateLimitedError as e:
                 return done, e
+            except ContentParseError as e:
+                # 解析不到正文 → 不落库（content_text 保持 NULL），
+                # 下一轮还会选中它重试。
+                self.stats.items_failed += 1
+                utils.logger.warning(
+                    f"[t66y-cdp] 详情补采解析失败（保留待重试）tid={rec['item_key']}：{e}"
+                )
             except Exception as e:  # noqa: BLE001
                 self.stats.items_failed += 1
                 utils.logger.warning(
@@ -984,6 +1009,15 @@ class T66yCdpCrawler:
             html = await session.fetch_html(
                 source_url, wait_selector="div.tpc_content", isolated=isolated
             )
+            # ⚠️ 403 必须在这里识别并抛出去 —— 不能静默往下走：
+            # 403 页里没有帖子行，解析出来是空正文，落库后 content_text=''，
+            # 而断点判据是 `content_text IS NULL` → 这一条会被当成
+            # 「已补采」而**永远不再重试**，数据静默丢失。
+            if is_forbidden(html):
+                self.stats.boards_rate_limited += 1
+                raise RateLimitedError(
+                    f"tid={item.tid} 详情页返回 403（站点限流）"
+                )
             self.stats.pages_opened += 1
             detail = parse_thread_page(html, source_url, item.tid)
             topic = detail.topic_post
@@ -997,6 +1031,15 @@ class T66yCdpCrawler:
             # （`magnet:?xt=urn:btih:...`），不需要额外的 rmdown 解析。
             magnet_links = list(detail.magnet_links or [])
             summary = strip_tags(content_text)[:200]
+
+        # 正文为空 → **不落库**（content_text 保持 NULL，断点才能重试）。
+        # 落库空正文等于把这一条标记成「已补采」，而断点判据是
+        # `content_text IS NULL` —— 一旦落空就永远不会再抓，
+        # 数据静默缺失（实测踩过：403 页解析出空正文）。
+        if self.include_content and not content_text and not content_html:
+            raise ContentParseError(
+                f"tid={item.tid} 详情页解析不到正文（content_text/content_html 皆空）"
+            )
 
         raw_json = None
         # 只在**真有磁力**时才写 raw_json —— 否则给无磁力的帖子也塞一个

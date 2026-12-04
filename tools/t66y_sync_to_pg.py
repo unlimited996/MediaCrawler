@@ -174,6 +174,16 @@ def convert_row(row: sqlite3.Row, spec: Dict[str, Any]) -> List[Any]:
             out.append(parse_bool(v))
         else:
             out.append(v)
+    # psycopg 不会自动把 dict/list 适配成 jsonb —— 必须显式包 Jsonb，
+    # 否则报 `cannot adapt type 'dict' using placeholder '%s'`。
+    from psycopg.types.json import Jsonb
+
+    for i, col in enumerate(spec["columns"]):
+        if col in spec["json_cols"]:
+            v = out[i]
+            if v is None:
+                continue
+            out[i] = Jsonb(v)
     return out
 
 
