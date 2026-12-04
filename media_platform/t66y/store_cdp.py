@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import Text, cast, func, select, update
+from sqlalchemy import Text, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.models_t66y_cdp import (
@@ -334,19 +334,47 @@ class T66yCdpStore:
         newest_first: bool = True,
         category_fids: Optional[Sequence[int]] = None,
     ) -> List[Dict[str, Any]]:
-        """取**还没抓正文**的帖子（详情层补采用）。
+        """取**还没抓完详情**的帖子（详情层补采用）。
 
-        判据用 `content_text IS NULL` —— 天然幂等：抓到正文后这行就不再被选中，
+        判据（两条都算「没抓完」）：
+          ① `content_text` 为空 —— 详情页还没抓过；
+          ② 缺磁力标记 —— `raw_json.detail_scanned` 不存在。
+             详情抓过时会写 `detail_scanned=true`，表示「这个帖子**确认**没有磁力」
+             （讨论帖、无码区的日常帖），不必反复重抓；
+             没有这个标记的（raw_json 为空、或缺这个键）一律重抓 ——
+             这样才能把「之前解析漏了 rmdown 形态磁力」的帖子捞回来
+             （2026-12-05 实测：漏解析导致一批帖子明明有磁力却显示为空）。
+
+        天然幂等：抓完并写上标记后，这行就不再被选中，
         所以中断后重跑自动从断点继续，不用额外的进度表。
 
         ``newest_first=True`` 时按发帖时间倒序（先补近期高价值内容）。
         """
-        cond = T66yCdpItem.content_text.is_(None)
+        cond = or_(
+            # ① 详情还没抓（正文为空）
+            T66yCdpItem.content_text.is_(None),
+            T66yCdpItem.content_text == "",
+            # ② 磁力还没拿到 —— 但要区分「确认无磁力」与「没抓到磁力」：
+            #    详情抓过时会写 raw_json.detail_scanned=true，
+            #    那种是**确认没有磁力**（如讨论帖），不必再抓；
+            #    没有这个标记的（含 raw_json 为空/缺键）一律重抓。
+            #    ⚠️ 用 SQLAlchemy 的 JSON 索引表达式，PG 生成 `->>`、
+            #       SQLite 生成 `json_extract()`，两边都能跑。
+            T66yCdpItem.raw_json.is_(None),
+            T66yCdpItem.raw_json["detail_scanned"].as_string().is_(None),
+        )
         if category_fids:
             cond = cond & T66yCdpItem.category_fid.in_(list(category_fids))
+        # 排序：**没抓过正文的优先**，其次按发帖时间倒序（先补近期）。
+        # 为什么分两档：待补采集合里混着两类 ——
+        #   ① 详情从没抓过（content_text 为空）→ 必须抓，覆盖面靠它；
+        #   ② 抓过但缺 detail_scanned 标记（旧数据，磁力可能漏解析）→ 重抓补磁力。
+        # 两者按同一时间序排会让「已抓过的」把新帖子挤后面，覆盖速度腰斩。
+        no_content_first = (T66yCdpItem.content_text.is_(None)).desc()
         order = (
+            no_content_first,
             T66yCdpItem.published_ts.desc()
-            if newest_first else T66yCdpItem.published_ts.asc()
+            if newest_first else T66yCdpItem.published_ts.asc(),
         )
         rows = (await session.execute(
             select(
@@ -585,6 +613,16 @@ class T66yCdpStore:
 
     @staticmethod
     def _item_dict(r: T66yCdpItem) -> Dict[str, Any]:
+        # 图片：优先用 S3 备份路径，**没有备份的才回落原站 CDN URL**。
+        # 这样「图片入 S3」可以后置 —— 备份任务跑完后前端自动切到 S3，
+        # 没备份的帖子也照样能显示图（原站 CDN 实测无防盗链，直连 200）。
+        raw = r.raw_json or {}
+        s3_map = {}
+        if isinstance(raw, dict):
+            s3_map = raw.get("s3_images") or {}
+        images = list(r.image_urls or [])
+        if s3_map:
+            images = [s3_map.get(u) or u for u in images]
         return {
             "id": r.id,
             "item_key": r.item_key,
@@ -599,7 +637,7 @@ class T66yCdpStore:
             "tags": r.tags or [],
             "reply_count": r.reply_count or 0,
             "like_count": r.like_count or 0,
-            "image_urls": r.image_urls or [],
+            "image_urls": images,
             "source_url": r.source_url or "",
             "board_url": r.board_url or "",
             "source_site": r.source_site or "",

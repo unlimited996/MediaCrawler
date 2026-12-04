@@ -189,7 +189,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--max-items", type=int, default=0, help="本轮最多补采多少条（0=不限）")
     p.add_argument("--batch", type=int, default=100, help="每次从库里取多少条待补")
     p.add_argument("--boards", type=str, default="", help="只补指定板块 fid，逗号分隔")
-    p.add_argument("--backoff", type=int, default=900, help="限流/异常退避秒数")
+    p.add_argument("--backoff", type=int, default=60, help="限流/异常退避秒数")
     p.add_argument("--log-every", type=int, default=20, help="每 N 条打一条进度")
     p.add_argument("--concurrency", type=int, default=1,
                    help="并发协程数（每个协程独占一个标签页；>1 会更快但更易触发限流）")

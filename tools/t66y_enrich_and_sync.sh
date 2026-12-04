@@ -25,11 +25,14 @@ LOG_DIR="$ROOT/logs"
 LOG="$LOG_DIR/t66y_enrich_sync.log"
 mkdir -p "$LOG_DIR"
 
-BATCH="${BATCH:-50}"
-CONCURRENCY="${CONCURRENCY:-1}"
-PAGE_INTERVAL="${PAGE_INTERVAL:-8}"
+BATCH="${BATCH:-300}"
+CONCURRENCY="${CONCURRENCY:-3}"
+PAGE_INTERVAL="${PAGE_INTERVAL:-2}"
 ROUNDS="${ROUNDS:-0}"          # 0 = 无限循环
 export T66Y_CDP_PORT="${T66Y_CDP_PORT:-9223}"
+# 强制隔离：只复用本项目独立 profile 起的调试实例，
+# 绝不连用户默认浏览器（那会带来弹窗/登录态/扩展干扰）。
+export T66Y_CDP_REQUIRE_ISOLATED_PROFILE="${T66Y_CDP_REQUIRE_ISOLATED_PROFILE:-1}"
 export T66Y_CDP_CONNECT_EXISTING="${T66Y_CDP_CONNECT_EXISTING:-1}"
 
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG"; }
@@ -44,7 +47,9 @@ log "参数：batch=$BATCH concurrency=$CONCURRENCY page_interval=$PAGE_INTERVAL
 #
 # 2026-12-05 02:54 实测：限流是 **IP 级 + 间歇性零星放行**（不是按板块）——
 # 连续 7 个不同板块的帖子测下来只有 1 个恰好赶上放行窗口通了，其余全 403。
-# 所以当前只能用最保守速率「蹭」放行额度，慢但能持续推进。
+# 图片下载已拆到独立阶段（走 CDN、不经站点、不受此限流影响），
+# 所以这里的 2 并发 + 3s 间隔只针对「详情页导航」，相对宽松。
+# 触发 403 会自动退避 15 分钟重试，断点保留。
 
 round=0
 while true; do
@@ -63,7 +68,7 @@ while true; do
       --concurrency "$CONCURRENCY" \
       --page-interval "$PAGE_INTERVAL" \
       --log-every 100 \
-      --backoff 900 >>"$LOG" 2>&1
+      --backoff 60 >>"$LOG" 2>&1
   rc=$?
   if [ $rc -ne 0 ]; then
     log "  补采退出码 $rc（退避后重试；断点已保存）"

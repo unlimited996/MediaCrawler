@@ -114,7 +114,12 @@ T66Y_SKIP_BOARD_KEYWORDS = _env_str("T66Y_SKIP_BOARD_KEYWORDS", "博彩")
 #: 本机浏览器 CDP 主机（容器部署时指向宿主机）
 T66Y_CDP_HOST = _env_str("T66Y_CDP_HOST", "127.0.0.1")
 #: 本机浏览器 CDP 端口（chrome://inspect/#remote-debugging 页面显示的端口）
-T66Y_CDP_PORT = _env_int("T66Y_CDP_PORT", 9222)
+#: CDP 调试端口。**刻意不用默认的 9222** ——
+#: 9222 是 Chrome/Edge 开启远程调试时的常用端口，很容易撞上用户**自己的**
+#: 默认 profile 浏览器实例。连到那个实例上会连带继承它的登录态、扩展、
+#: 以及各种弹窗（使用须知/年龄门禁/环境检测），自动化时干扰极大。
+#: 9223 起是本项目专用端口，只服务于用独立 profile 起的实例。
+T66Y_CDP_PORT = _env_int("T66Y_CDP_PORT", 9223)
 #: 是否连接用户已开的浏览器（True）。False = 自己拉起一个浏览器实例。
 T66Y_CDP_CONNECT_EXISTING = _env_bool("T66Y_CDP_CONNECT_EXISTING", True)
 #: 自己拉起浏览器时是否无头
@@ -139,6 +144,14 @@ T66Y_CDP_INCLUDE_CONTENT = _env_bool("T66Y_CDP_INCLUDE_CONTENT", True)
 #: CDP 自启浏览器使用的独立 profile 目录（避免与其它平台的浏览器数据抢锁）
 T66Y_CDP_USER_DATA_DIR = _env_str(
     "T66Y_CDP_USER_DATA_DIR", "browser_data/t66y_cdp_profile"
+)
+#: 复用现有调试实例时，是否**要求它是用本项目独立 profile 起的**。
+#: True（默认）= 只复用「profile 路径 == T66Y_CDP_USER_DATA_DIR」的实例，
+#: 彻底避免连到用户自己的默认浏览器（那会带来弹窗/登录态/扩展的干扰）。
+#: 校验方式：连接后打开 chrome://version 读「配置文件路径」比对。
+#: 置 0 可放宽（会重新引入弹窗干扰）。
+T66Y_CDP_REQUIRE_ISOLATED_PROFILE = _env_bool(
+    "T66Y_CDP_REQUIRE_ISOLATED_PROFILE", True
 )
 
 

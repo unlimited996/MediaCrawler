@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -116,6 +117,66 @@ class CdpBrowserSession:
         #: 复用的标签页（全量抓取时每页新建+关闭标签页是纯开销）
         self._page = None
 
+    async def _profile_is_isolated(self) -> bool:
+        """校验当前实例用的是**本项目独立 profile**，而不是用户的默认 profile。
+
+        为什么必须校验：CDP 调试端口上跑的 Chrome 未必是本项目起的。
+        端口（尤其 9222 这种常用端口）很容易撞上用户**自己**开的浏览器，
+        连上去会连带继承它的登录态、扩展、以及各种弹窗
+        （使用须知 / 年龄门禁 / 环境检测）—— 自动化时干扰极大，
+        之前排查「页面为什么老弹窗」就是踩了这个。
+
+        校验方式：打开 ``chrome://version``，读页面里的「配置文件路径」
+        （``#profile_path``），与配置的 ``T66Y_CDP_USER_DATA_DIR`` 比对。
+        读不到（页面结构变了 / 权限不足）时**按不隔离处理**（保守）。
+        """
+        if not t66y_config.T66Y_CDP_REQUIRE_ISOLATED_PROFILE:
+            return True
+        want = os.path.normcase(os.path.abspath(str(
+            t66y_config.T66Y_CDP_USER_DATA_DIR
+        )))
+        try:
+            page = await self.context.new_page()
+        except Exception as e:  # noqa: BLE001
+            utils.logger.warning(
+                f"[t66y-cdp] 无法校验浏览器 profile（开页失败：{e}），按不隔离处理"
+            )
+            return False
+        try:
+            await page.goto("chrome://version", timeout=15000,
+                            wait_until="domcontentloaded")
+            actual = await page.evaluate(
+                "() => { const el = document.getElementById('profile_path');"
+                " return el ? (el.textContent || el.innerText || '') : ''; }"
+            )
+        except Exception as e:  # noqa: BLE001
+            utils.logger.warning(
+                f"[t66y-cdp] 读 chrome://version 失败（{e}），按不隔离处理"
+            )
+            return False
+        finally:
+            try:
+                await asyncio.wait_for(page.close(), timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+        actual = (actual or "").strip()
+        if not actual:
+            utils.logger.warning(
+                "[t66y-cdp] chrome://version 没读到「配置文件路径」，按不隔离处理"
+            )
+            return False
+        got = os.path.normcase(os.path.abspath(actual))
+        ok = got == want or got.startswith(want + os.sep)
+        if ok:
+            utils.logger.info(f"[t66y-cdp] 浏览器 profile 校验通过：{actual}")
+        else:
+            utils.logger.warning(
+                f"[t66y-cdp] 浏览器 profile 不是本项目的独立目录，放弃复用："
+                f"实际={actual} 期望={want}"
+                f"（连用户的默认浏览器会带来弹窗/登录态干扰）"
+            )
+        return ok
+
     async def start(self) -> None:
         """连接浏览器（优先连已有的，失败则自启一个）。"""
         from playwright.async_api import async_playwright
@@ -194,6 +255,18 @@ class CdpBrowserSession:
                 self.manager.connect_existing = True
                 self.manager._keep_browser_open = True
                 self.context = contexts[0]
+                # profile 隔离校验：连上的必须是用本项目独立 profile 起的实例，
+                # 否则会继承用户默认浏览器的弹窗/登录态/扩展（干扰自动化）。
+                if not await self._profile_is_isolated():
+                    try:
+                        await browser.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.manager = None
+                    self.context = None
+                    raise RuntimeError(
+                        "连上的调试实例不是本项目的独立 profile，已断开（避免弹窗干扰）"
+                    )
                 return
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{ws_url}: {e}")
@@ -301,6 +374,17 @@ class CdpBrowserSession:
                 self.manager.connect_existing = True
                 self.manager._keep_browser_open = True
                 self.context = contexts[0]
+                # profile 隔离校验（与 _connect_existing 同一套理由）：
+                # 端口上跑的可能是用户自己的浏览器，连上去会继承它的弹窗/
+                # 登录态/扩展。自启前的端口扫描同样不能放过这种情况。
+                if not await self._profile_is_isolated():
+                    try:
+                        await browser.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self.manager = None
+                    self.context = None
+                    continue
                 return True
             except Exception:  # noqa: BLE001
                 continue
@@ -549,10 +633,20 @@ class T66yCdpCrawler:
         self.resume = resume
         #: 列表页之间的间隔（秒）—— 防站点限流（403）
         self.page_interval = max(0.0, float(page_interval or 0))
+        #: **自适应间隔**：连续成功就加快，撞上 403 就减速。
+        #: 站点限流阈值是动态的（实测同一 IP 有时放行有时全 403），
+        #: 固定间隔不是快就是慢 —— 自适应能自动逼近阈值最大化吞吐。
         #: 同一页内容连续出现多少次就判定「分页失效」（防循环分页白翻几千页）
         self.max_page_repeat = max(1, int(max_page_repeat or 3))
         #: 单条详情抓取的整体限时（秒）—— 防止某个 await 挂死拖垮整个补采
         self.detail_timeout = max(30.0, float(detail_timeout or 90.0))
+        #: **自适应间隔**：连续成功就加快，撞上 403 就减速。
+        #: 站点限流阈值是动态的（实测同一 IP 有时放行有时全 403），
+        #: 固定间隔不是快就是慢 —— 自适应能自动逼近阈值最大化吞吐。
+        self._adaptive_min = 0.5
+        self._adaptive_max = 30.0
+        self._ok_streak = 0
+        self._interval_lock = asyncio.Lock()
         self.stats = CdpCrawlStats()
         self._store = store
         self._session: Optional[CdpBrowserSession] = None
@@ -677,11 +771,13 @@ class T66yCdpCrawler:
                 for rec in pending:
                     if limit and done >= limit:
                         return done
-                    if self.page_interval:
-                        await asyncio.sleep(self.page_interval)
+                    await self._sleep_interval(self.page_interval)
                     ok, exc = await _one(rec)
                     if isinstance(exc, RateLimitedError):
+                        await self._on_rate_limited()
                         raise exc
+                    if ok:
+                        await self._on_success()
                     if isinstance(exc, ContentParseError):
                         utils.logger.warning(
                             f"[t66y-cdp] 详情补采解析失败（保留待重试）"
@@ -713,8 +809,7 @@ class T66yCdpCrawler:
         """并发补采的一个分片（串行处理自己那批）。"""
         done = 0
         for rec in shard:
-            if page_interval:
-                await asyncio.sleep(page_interval)
+            await self._sleep_interval(page_interval)
             board = Board(
                 fid=rec["category_fid"],
                 name=rec["category_name"],
@@ -738,7 +833,9 @@ class T66yCdpCrawler:
                     timeout=self.detail_timeout,
                 )
                 done += 1
+                await self._on_success()
             except RateLimitedError as e:
+                await self._on_rate_limited()
                 return done, e
             except ContentParseError as e:
                 # 解析不到正文 → 不落库（content_text 保持 NULL），
@@ -753,6 +850,29 @@ class T66yCdpCrawler:
                     f"[t66y-cdp] 详情补采失败 tid={rec['item_key']}：{e}"
                 )
         return done, None
+
+    async def _sleep_interval(self, base: float) -> None:
+        """按当前自适应间隔等待（并发下用锁避免同时改）。"""
+        async with self._interval_lock:
+            interval = self.page_interval
+        if interval:
+            await asyncio.sleep(interval)
+
+    async def _on_success(self) -> None:
+        """连续成功 → 间隔缩小（下限 _adaptive_min）。"""
+        async with self._interval_lock:
+            self._ok_streak += 1
+            if self._ok_streak >= 8 and self.page_interval > self._adaptive_min:
+                self.page_interval = max(
+                    self._adaptive_min, self.page_interval * 0.7
+                )
+                self._ok_streak = 0
+
+    async def _on_rate_limited(self) -> None:
+        """撞上 403 → 间隔放大（上限 _adaptive_max）。"""
+        async with self._interval_lock:
+            self._ok_streak = 0
+            self.page_interval = min(self._adaptive_max, self.page_interval * 2 + 1)
 
     async def crawl_boards(self, session: CdpBrowserSession, store) -> CdpCrawlStats:
         """用**已有 session** 跑一轮（不建也不销 session）。
@@ -1056,11 +1176,17 @@ class T66yCdpCrawler:
             )
 
         raw_json = None
-        # 只在**真有磁力**时才写 raw_json —— 否则给无磁力的帖子也塞一个
-        # `{"magnet_links": []}`，既浪费存储，又让「已有磁力」的统计失真
-        # （实测会把 200 条无磁力帖算成有磁力）。
-        if magnet_links:
-            raw_json = {"magnet_links": magnet_links}
+        # raw_json 记录详情层的抓取结论：
+        #   magnet_links   —— 磁力链接列表（可能为空）
+        #   detail_scanned —— true 表示「详情页已完整解析过，确认磁力情况」
+        # 有了这个标记，补采器才能区分「确认无磁力」与「还没抓到磁力」——
+        # 后者必须重抓（rmdown 形态的磁力曾经被漏解析过）。
+        # ⚠️ 只在**真有磁力**时才写 magnet_links；无磁力也写 detail_scanned，
+        #    这样「无磁力帖」不会被反复重抓。
+        if self.include_content:
+            raw_json = {"detail_scanned": True}
+            if magnet_links:
+                raw_json["magnet_links"] = magnet_links
 
         if db is not None:
             await self._save_item(db, store, board, item, content_text, content_html,

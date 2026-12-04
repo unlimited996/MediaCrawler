@@ -652,3 +652,38 @@ def test_detail_empty_content_does_not_write_row() -> None:
     saved, raised = asyncio.run(_go())
     assert raised is True, "解析不到正文应抛 ContentParseError"
     assert saved == [], f"不得落库空正文：{saved}"
+
+
+def test_adaptive_interval_helpers_live_on_crawler() -> None:
+    """自适应速率的三个方法必须挂在 T66yCdpCrawler 上。
+
+    回归防护：这两个类都有 `async def start()`，早先按 start() 锚点插入方法时
+    插进了 CdpBrowserSession，导致运行时报
+    `AttributeError: 'T66yCdpCrawler' object has no attribute '_sleep_interval'`
+    —— 补采静默停摆 15 分钟才发现（退避里）。
+    """
+    from media_platform.t66y.cdp_crawler import CdpBrowserSession, T66yCdpCrawler
+
+    for name in ("_sleep_interval", "_on_success", "_on_rate_limited"):
+        assert hasattr(T66yCdpCrawler, name), f"T66yCdpCrawler 缺 {name}"
+        assert not hasattr(CdpBrowserSession, name), (
+            f"{name} 不该在 CdpBrowserSession 上（会插错类）"
+        )
+
+
+def test_adaptive_interval_shrinks_on_success_and_grows_on_403() -> None:
+    """连续成功 → 间隔变小；撞 403 → 间隔变大。"""
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    async def _go():
+        c = T66yCdpCrawler(board_fids=[1], include_content=True, page_interval=4.0)
+        start = c.page_interval
+        for _ in range(8):
+            await c._on_success()
+        after_ok = c.page_interval
+        await c._on_rate_limited()
+        return start, after_ok, c.page_interval
+
+    start, after_ok, after_403 = asyncio.run(_go())
+    assert after_ok < start, f"连续成功后间隔应变小：{start} → {after_ok}"
+    assert after_403 > after_ok, f"撞 403 后间隔应变大：{after_ok} → {after_403}"
