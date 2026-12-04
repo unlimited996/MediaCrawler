@@ -51,6 +51,13 @@ export interface T66yCdpItem {
   reply_count?: number
   like_count?: number
   image_urls?: string[]
+  /**
+   * 详情页抓到的附加信息。
+   * 磁力链接放在这里：`magnet_links` 是 `magnet:?xt=urn:btih:...` 数组
+   * （站点详情页正文里直接就能提取，不需要额外解析）。
+   * 只有**真的有磁力**时后端才会写这个字段（无磁力的帖子是 null）。
+   */
+  raw_json?: { magnet_links?: string[] } | null
   /** 来源信息 */
   source_url?: string | null
   board_url?: string | null

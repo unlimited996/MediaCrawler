@@ -25,9 +25,9 @@ LOG_DIR="$ROOT/logs"
 LOG="$LOG_DIR/t66y_enrich_sync.log"
 mkdir -p "$LOG_DIR"
 
-BATCH="${BATCH:-100}"
-CONCURRENCY="${CONCURRENCY:-2}"
-PAGE_INTERVAL="${PAGE_INTERVAL:-4}"
+BATCH="${BATCH:-50}"
+CONCURRENCY="${CONCURRENCY:-1}"
+PAGE_INTERVAL="${PAGE_INTERVAL:-8}"
 ROUNDS="${ROUNDS:-0}"          # 0 = 无限循环
 export T66Y_CDP_PORT="${T66Y_CDP_PORT:-9223}"
 export T66Y_CDP_CONNECT_EXISTING="${T66Y_CDP_CONNECT_EXISTING:-1}"
@@ -41,6 +41,10 @@ log "参数：batch=$BATCH concurrency=$CONCURRENCY page_interval=$PAGE_INTERVAL
 # 默认取保守值：2 并发 + 4s 间隔（约 0.3 条/s，124,304 条约 4.6 天）。
 # 想更快可以调大，但会明显更容易触发 403 —— 触发后会退避 15 分钟重试，
 # 反而更慢。
+#
+# 2026-12-05 02:54 实测：限流是 **IP 级 + 间歇性零星放行**（不是按板块）——
+# 连续 7 个不同板块的帖子测下来只有 1 个恰好赶上放行窗口通了，其余全 403。
+# 所以当前只能用最保守速率「蹭」放行额度，慢但能持续推进。
 
 round=0
 while true; do

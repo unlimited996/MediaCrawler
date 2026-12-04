@@ -601,4 +601,8 @@ class T66yCdpStore:
             "crawled_at": r.crawled_at.isoformat() if r.crawled_at else None,
             "first_seen_at": r.first_seen_at.isoformat() if r.first_seen_at else None,
             "updated_at": r.updated_at.isoformat() if r.updated_at else None,
+            # 磁力链接放在 raw_json.magnet_links（详情页抓取时写入）。
+            # 不返回的话前端详情面板拿不到磁力 —— 实测踩过：
+            # 后端存了 58 条磁力，但接口字段里根本没有 raw_json，前端只能显示空。
+            "raw_json": r.raw_json or None,
         }

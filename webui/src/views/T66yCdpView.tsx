@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ChevronDown, ChevronRight, ExternalLink, FolderTree, Loader2, Play, RefreshCw,
+  ChevronDown, ChevronRight, ExternalLink, FolderTree, Loader2, Magnet, Play, RefreshCw,
   ScrollText, Search, Trash2, X,
 } from 'lucide-react'
 import { t66yCdpApi } from '@/lib/api'
@@ -55,12 +55,48 @@ function rangeToStart(days: string): string | undefined {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} 00:00:00`
 }
 
+/** 复制到剪贴板。navigator.clipboard 在非 HTTPS 下不可用，降级 execCommand。 */
+function fallbackCopy(text: string, ok: () => void) {
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+    ok()
+  } catch {
+    /* 复制失败：静默忽略，用户可手动选中 */
+  }
+}
+
 function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
   const q = useQuery({
     queryKey: ['t66yCdpItem', id],
     queryFn: async () => (await t66yCdpApi.item(id)).data,
   })
   const d = q.data as T66yCdpItem | undefined
+  // 磁力链接在后端 raw_json.magnet_links 里（`magnet:?xt=urn:btih:...`）。
+  // 后端只在**真的有磁力**时才写这个字段，无磁力的帖子是 null。
+  const magnetLinks = useMemo(
+    () => (d?.raw_json?.magnet_links || []).filter(Boolean),
+    [d?.raw_json],
+  )
+  const [copied, setCopied] = useState('')
+  const copyMagnet = (m: string) => {
+    const done = () => {
+      setCopied(m)
+      setTimeout(() => setCopied(''), 1200)
+    }
+    // navigator.clipboard 在非 HTTPS 环境不可用，降级到 execCommand
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(m).then(done).catch(() => fallbackCopy(m, done))
+    } else {
+      fallbackCopy(m, done)
+    }
+  }
 
   return (
     <div className="flex w-[460px] flex-shrink-0 flex-col border-l border-cyber-border-subtle bg-cyber-bg-base/40">
@@ -125,6 +161,39 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
                       className="rounded border border-cyber-neon-pink/30 bg-cyber-neon-pink/10 px-1.5 py-0.5 text-[10px] font-mono text-cyber-neon-pink">
                       #{t}
                     </span>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            {magnetLinks.length > 0 && (
+              <section>
+                <div className="mb-1 flex items-center gap-1 text-[11px] font-mono text-cyber-text-muted">
+                  <Magnet className="h-3.5 w-3.5" /> 磁力链接
+                  <span className="text-cyber-neon-cyan">（{magnetLinks.length}）</span>
+                </div>
+                <div className="space-y-1">
+                  {magnetLinks.map((m, i) => (
+                    <div key={i}
+                      className="flex items-start gap-1 rounded border border-cyber-border-subtle bg-cyber-bg-base/70 px-1.5 py-1">
+                      <a href={m}
+                         className="min-w-0 flex-1 break-all font-mono text-[10px] leading-relaxed text-cyber-neon-cyan hover:underline"
+                         title={m}>
+                        {m}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => copyMagnet(m)}
+                        title="复制磁力链接"
+                        className={`shrink-0 rounded border px-1 text-[10px] font-mono ${
+                          copied === m
+                            ? 'border-cyber-neon-green/40 bg-cyber-neon-green/10 text-cyber-neon-green'
+                            : 'border-cyber-border-subtle text-cyber-text-secondary hover:border-cyber-neon-cyan hover:text-cyber-neon-cyan'
+                        }`}
+                      >
+                        {copied === m ? '已复制' : '复制'}
+                      </button>
+                    </div>
                   ))}
                 </div>
               </section>
