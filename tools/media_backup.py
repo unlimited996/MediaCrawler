@@ -336,6 +336,12 @@ async def _enqueue_missing(session, limit: int = 500) -> int:
             content_id, story_id = str(m.target_id), m.target_id
         elif m.target_type == "comment" and m.target_id in comment_map:
             platform, content_id, story_id = comment_map[m.target_id]
+        elif m.target_type == "t66y":
+            # 草榴正文图：platform/content_id 直接来自 target_type/target_id
+            # （target_id = t66y_cdp_item.item_key），没有 story/comment 概念。
+            platform = "t66y"
+            content_id = str(m.target_id)
+            story_id = None
         else:
             continue
         row = MediaBackup(
@@ -376,6 +382,8 @@ _PLATFORM_REFERER = {
     "wb": "https://weibo.com/",
     "tieba": "https://tieba.baidu.com/",
     "zhihu": "https://www.zhihu.com/",
+    # 草榴：正文图走 CDN（image.acg.lol 等），带站点 Referer 更稳
+    "t66y": "https://can.tcp.pp.ua/",
 }
 
 
