@@ -393,7 +393,11 @@ class CdpBrowserSession:
                 if isolated:
                     try:
                         if not page.is_closed():
-                            await page.close()
+                            # close() 在页面还有进行中导航时可能挂住 →
+                            # 必须限时，否则整个抓取会静默卡死
+                            # （2026-12-05 实测：脚本卡了 2 小时无任何进展，
+                            #   日志停在最后一次退避那一行）。
+                            await asyncio.wait_for(page.close(), timeout=10)
                     except Exception:  # noqa: BLE001
                         pass
         raise last_exc if last_exc else RuntimeError("fetch_html 失败")
@@ -529,6 +533,7 @@ class T66yCdpCrawler:
         resume: bool = False,
         page_interval: Optional[float] = None,
         max_page_repeat: int = 3,
+        detail_timeout: float = 90.0,
         store=None,
     ) -> None:
         self.base_url = t66y_config.T66Y_BASE_URL
@@ -546,6 +551,8 @@ class T66yCdpCrawler:
         self.page_interval = max(0.0, float(page_interval or 0))
         #: 同一页内容连续出现多少次就判定「分页失效」（防循环分页白翻几千页）
         self.max_page_repeat = max(1, int(max_page_repeat or 3))
+        #: 单条详情抓取的整体限时（秒）—— 防止某个 await 挂死拖垮整个补采
+        self.detail_timeout = max(30.0, float(detail_timeout or 90.0))
         self.stats = CdpCrawlStats()
         self._store = store
         self._session: Optional[CdpBrowserSession] = None
@@ -634,8 +641,12 @@ class T66yCdpCrawler:
                 # isolated=True：并发时每条帖子独占一个标签页 ——
                 # 否则多个协程共用同一个复用标签页，导航会互相打断
                 # （net::ERR_ABORTED / "interrupted by another navigation"）。
-                await self._crawl_item(session, store, board, item,
-                                       isolated=(workers > 1))
+                # 整体限时：任何一处 await 挂住都不能拖死整个补采。
+                await asyncio.wait_for(
+                    self._crawl_item(session, store, board, item,
+                                     isolated=(workers > 1)),
+                    timeout=self.detail_timeout,
+                )
                 return 1, None
             except RateLimitedError as e:
                 return 0, e
@@ -722,7 +733,10 @@ class T66yCdpCrawler:
                 publish_ts=rec["published_ts"],
             )
             try:
-                await self._crawl_item(session, store, board, item, isolated=True)
+                await asyncio.wait_for(
+                    self._crawl_item(session, store, board, item, isolated=True),
+                    timeout=self.detail_timeout,
+                )
                 done += 1
             except RateLimitedError as e:
                 return done, e
