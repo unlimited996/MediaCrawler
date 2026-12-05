@@ -5,6 +5,30 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-05] 修复：t66y 图片 S3 备份接入自动化 + library 内网端点
+
+背景：`d369c52` 把图片入 S3 改为复用 `media_backup` 推送链路（删掉自实现的上传），
+但接入层还有两个真实缺口，导致「镜像里跑起来也不会自己备份 t66y 图片」：
+
+- **入队没有调用点**：全仓只有 `tools/t66y_images_enqueue.py` 自己的 docstring 提到
+  `python -m tools.t66y_images_enqueue`，没有任何 boot task / 调度器调用。
+  xhs 图片是在抓取时写进 `MediaAttachment`，所以备份循环自动接管；
+  t66y 只写 `t66y_cdp_item.image_urls`，`enqueue_missing()` 扫不到 → 永远不会建备份任务。
+- **library 容器缺内网 S3 端点**：备份循环跑在 library 进程，群晖 compose 只有
+  crawler 配了 `S3_INTERNAL_ENDPOINT`；为空时 `internal_settings_for()` 走公网 endpoint，
+  触发已修过的 NAT 回流大包卡死。
+
+改动：
+- `api/services/boot_tasks.py`：新增 `t66y_s3_step(engine, phase)` 接缝函数
+  （只建媒体行 / 回写对象键，不碰上传），`start_s3_backup()` 的 60s 循环按
+  `enqueue → enqueue_missing → run_backup_batch → sync` 顺序调用；sqlite 开发模式跳过，
+  老镜像缺模块或任何异常都只记日志，不影响其它平台备份。
+- `deploy/synology/docker-compose.yml`：library 段补 `S3_INTERNAL_ENDPOINT`
+  （与 crawler 一致的内网 Garage 地址）。
+- 测试 `tests/test_s3_boot_enqueue.py` 5 例（入队/回写/异常吞掉/无效 phase/循环接线顺序）。
+
+验证：可跑测试 33 例全绿（含 trace 9、平台 6、导出 13、本修复 5）；`tsc -b --noEmit` 通过。
+
 ## [2026-11-30] 新增：抓取行为结构化追踪（run 级 + 请求级）
 
 背景：排查「抓一半没了 / 被 461 拦了 / 某篇一直失败」时，只有

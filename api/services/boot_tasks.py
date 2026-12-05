@@ -164,6 +164,45 @@ def start_video_batch() -> None:
         _log("video-batch", f"启动失败：{e}")
 
 
+#: 每轮最多把多少张 t66y 图片接入 media_attachment（小于单批上传量，避免 pending 堆积）
+T66Y_S3_ENQUEUE_LIMIT = int(os.getenv("T66Y_S3_ENQUEUE_LIMIT", "60"))
+
+
+async def t66y_s3_step(engine, phase: str) -> None:
+    """t66y 图片接入 S3 备份：只做「建媒体行 / 回写对象键」，不碰上传逻辑。
+
+    这是 S3 备份循环与 t66y 之间的唯一接缝：
+      enqueue → t66y_cdp_item.image_urls 写成 MediaAttachment
+                （随后 enqueue_missing 才会为它们建 MediaBackup 任务）
+      sync    → run_backup_batch 上传成功后，把 object_key 回写 raw_json.s3_images
+                （前端 _item_dict 据此把图片切到 S3 路径）
+
+    失败只记日志，绝不影响其它平台的备份，更不影响 API 启动。
+    """
+    if phase not in ("enqueue", "sync"):
+        return
+    try:
+        from tools.t66y_images_enqueue import enqueue_items, sync_s3_map
+        from sqlalchemy.ext.asyncio import AsyncSession
+
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            if phase == "enqueue":
+                result = await enqueue_items(session, limit=T66Y_S3_ENQUEUE_LIMIT)
+                added = int((result or {}).get("media_added") or 0)
+                if added:
+                    _log("s3-backup", f"t66y 图片入队 {added} 条")
+            else:
+                written = int(await sync_s3_map(session) or 0)
+                if written:
+                    _log("s3-backup", f"t66y S3 映射回写 {written} 条")
+    except ImportError as e:
+        # 老镜像没有这个模块：跳过即可，不影响既有备份
+        _log("s3-backup", f"t66y S3 接入模块不可用（跳过）：{e}")
+    except Exception as e:
+        _log("s3-backup", f"t66y S3 {phase} 失败（不影响其它备份）："
+                          f"{type(e).__name__}: {e}")
+
+
 def start_s3_backup() -> None:
     """S3 媒体备份：建表 + 种子配置，然后起 60s 循环。"""
     try:
@@ -191,14 +230,37 @@ def start_s3_backup() -> None:
                 _log("s3-backup", f"初始化失败（不影响 API）：{e}")
 
             while True:
+                engine = None
                 try:
-                    # 入队量必须小于每批上传量，否则 pending 只涨不消
+                    from config.db_config import resolve_config_db_type
+                    from database.db_session import get_async_engine
+
+                    db_type = resolve_config_db_type()
+                    # t66y 的 media_attachment / media_backup / s3_config 只在 PG 上，
+                    # 本机 sqlite 开发模式直接跳过接入步骤（既有备份照跑）
+                    if db_type not in (None, "", "sqlite"):
+                        engine = get_async_engine(db_type)
+                    if engine is not None:
+                        # ① t66y 图片 → MediaAttachment（enqueue_missing 才会看到它们）
+                        await t66y_s3_step(engine, "enqueue")
+
+                    # ② 入队量必须小于每批上传量，否则 pending 只涨不消
                     # （原来 200 入队 vs 20 上传，队列 10:1 爆炸）
                     await enqueue_missing(limit=60)
                     await run_backup_batch()
+
+                    if engine is not None:
+                        # ③ 上传成功的 object_key 回写 t66y_cdp_item.raw_json.s3_images
+                        await t66y_s3_step(engine, "sync")
                     await retry_orphaned_purges(limit=50)
                 except Exception as e:
                     _log("s3-backup", f"备份循环异常（继续运行）：{e}")
+                finally:
+                    if engine is not None:
+                        try:
+                            await engine.dispose()
+                        except Exception:
+                            pass
                 await asyncio.sleep(60)
 
         asyncio.create_task(_bg())
