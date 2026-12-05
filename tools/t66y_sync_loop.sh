@@ -19,6 +19,14 @@ echo "[$(date '+%F %T')] 同步循环启动，每 ${INTERVAL}s 一次" >> "$LOG"
 
 while true; do
     sleep "$INTERVAL"
+    # 抓取进程在跑时**跳过本轮**同步：两者同时操作同一份 WAL 模式的 SQLite
+    # 会互相踩（实测两个进程相隔 19s 相继抛
+    # "attempt to write a readonly database" 崩溃）。
+    LOCK="logs/.t66y_repair.lock"
+    if [ -f "$LOCK" ]; then
+        echo "[$(date '+%F %T')] 检测到回填进程在跑（$LOCK 存在），跳过本轮同步" >> "$LOG"
+        continue
+    fi
     echo "[$(date '+%F %T')] 开始同步" >> "$LOG"
     timeout 900 .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
     rc=$?

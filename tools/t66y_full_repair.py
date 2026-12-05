@@ -53,6 +53,10 @@ from media_platform.t66y.parser import (  # noqa: E402
 )
 
 DB_PATH = os.path.join(ROOT, "database", "sqlite_tables.db")
+#: 单实例锁文件。两个抓取进程并发写同一份 WAL 库会互相踩
+#: （实测相隔 19s 相继抛 "attempt to write a readonly database" 崩溃），
+#: 所以同机只允许一个回填进程；PG 同步循环也据此避开抓取的写窗口。
+LOCK_PATH = os.path.join(ROOT, "logs", ".t66y_repair.lock")
 
 
 # ---------------------------------------------------------------------------
@@ -103,23 +107,51 @@ def save_item(rec: Dict[str, Any], detail_text: str, content_html: str,
     raw_json: Dict[str, Any] = {"detail_scanned": True}
     if magnet_links:
         raw_json["magnet_links"] = magnet_links
-    conn = sqlite3.connect(DB_PATH, timeout=60)
-    conn.execute(
-        """UPDATE t66y_cdp_item
-           SET content_text=?, content_html=?, summary=?, image_urls=?, tags=?,
-               author=?, published_ts=?, published_at=?, raw_json=?, updated_at=?
-           WHERE id=?""",
-        (
-            detail_text, content_html, summary, json.dumps(image_urls),
-            json.dumps(tags or []), author or rec.get("author") or "",
-            published_ts or rec.get("published_ts") or 0,
-            _iso(published_ts or rec.get("published_ts") or 0),
-            json.dumps(raw_json, ensure_ascii=False),
-            _now_iso(), rec["id"],
-        ),
+    params = (
+        detail_text, content_html, summary, json.dumps(image_urls),
+        json.dumps(tags or []), author or rec.get("author") or "",
+        published_ts or rec.get("published_ts") or 0,
+        _iso(published_ts or rec.get("published_ts") or 0),
+        json.dumps(raw_json, ensure_ascii=False),
+        _now_iso(), rec["id"],
     )
-    conn.commit()
-    conn.close()
+    # 写库要能扛住并发读写（WAL 模式下多进程写同一份库）：
+    #   * OperationalError: attempt to write a readonly database —— WAL 的
+    #     -wal/-shm 共享内存在另一进程占用时的瞬时态，**重试即可**，
+    #     直接抛出会让整个抓取进程崩掉（实测两个任务相隔 19s 相继崩）。
+    #   * database is locked —— 写锁竞争，同理重试。
+    # 重试都失败就抛出去：条目没落库 → content_text 仍 NULL → 断点仍在，
+    # 下轮会重试，不会静默丢数据。
+    last_exc: Optional[BaseException] = None
+    for attempt in range(6):
+        conn = None
+        try:
+            conn = sqlite3.connect(DB_PATH, timeout=60)
+            conn.execute("PRAGMA busy_timeout=60000")
+            conn.execute(
+                """UPDATE t66y_cdp_item
+                   SET content_text=?, content_html=?, summary=?, image_urls=?, tags=?,
+                       author=?, published_ts=?, published_at=?, raw_json=?, updated_at=?
+                   WHERE id=?""",
+                params,
+            )
+            conn.commit()
+            return
+        except sqlite3.OperationalError as e:
+            last_exc = e
+            try:
+                if conn is not None:
+                    conn.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(1.0 * (attempt + 1))
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    raise last_exc if last_exc else RuntimeError("写库失败")
 
 
 def _now_iso() -> str:
@@ -376,6 +408,27 @@ class Repairer:
 
     # -- 主循环 -------------------------------------------------------
     async def run(self) -> int:
+        # 单实例锁：同机只允许一个回填进程（并发写 WAL 库会崩，见 LOCK_PATH 注释）
+        os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+        try:
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        except FileExistsError:
+            print("[全量回填] 已有另一个回填进程在运行（锁文件存在），拒绝并发启动。\n"
+                  f"           锁文件：{LOCK_PATH}\n"
+                  "           如确认那个进程已死，可删除该锁文件后再启动。",
+                  flush=True)
+            return 2
+        try:
+            return await self._run_locked()
+        finally:
+            try:
+                os.unlink(LOCK_PATH)
+            except OSError:
+                pass
+
+    async def _run_locked(self) -> int:
         total_pending = len(pending_items(limit=0, boards=self.args.boards))
         print(f"[全量回填] 待补采条目总数：{total_pending:,}")
         if not total_pending:
