@@ -139,15 +139,24 @@ class HttpFetcher:
     Cookie 头摘掉，改用 jar 决定），而详情页正好是
     read.php → htm_data/*.html 的 302 —— 手写 Cookie 会被门禁拦下。
     这里直接复用 T66yClient.cookies / _headers 的取值，不重写这套逻辑。
+
+    **并发是自适应的**：站点的限流是 IP 级且**间歇性放行**
+    （实测同一 IP 有时放行有时全 403），固定并发不是太快就是被打死。
+    撞 403 → 并发减半 + 退避；连续成功 → 缓慢回升。
     """
 
-    def __init__(self, concurrency: int = 12) -> None:
-        self.concurrency = concurrency
-        self.sem = asyncio.Semaphore(concurrency)
+    def __init__(self, concurrency: int = 12, max_concurrency: int = 24) -> None:
+        self.concurrency = max(1, concurrency)
+        self.max_concurrency = max(1, max_concurrency)
+        self.sem = asyncio.Semaphore(self.concurrency)
         self.client: Optional[Any] = None
         self._helper = T66yClient()
         self.stats = {"ok": 0, "empty": 0, "403": 0, "age_gate": 0,
                       "err": 0, "http404": 0}
+        #: 连续成功计数（用来缓慢提并发）
+        self.ok_streak = 0
+        #: 连续撞 403 的次数（用来加长退避）
+        self.limit_streak = 0
 
     async def __aenter__(self) -> "HttpFetcher":
         import httpx
@@ -170,6 +179,40 @@ class HttpFetcher:
         if self.client is not None:
             await self.client.aclose()
 
+    def _resize(self, new_c: int) -> None:
+        """调整并发上限（重建信号量）。"""
+        new_c = max(1, min(self.max_concurrency, new_c))
+        if new_c == self.concurrency:
+            return
+        self.concurrency = new_c
+        self.sem = asyncio.Semaphore(new_c)
+        # 已建立的连接池也要跟着放大，否则并发提不上去
+        if self.client is not None:
+            try:
+                self.client._transport._pool._max_connections = new_c + 6
+            except Exception:  # noqa: BLE001
+                pass
+
+    def on_rate_limited(self) -> None:
+        """撞 403：并发减半。"""
+        self.limit_streak += 1
+        self.ok_streak = 0
+        old = self.concurrency
+        self._resize(self.concurrency // 2)
+        if self.concurrency != old:
+            print(f"      ↘ 撞限流，并发 {old} → {self.concurrency}", flush=True)
+
+    def on_success(self) -> None:
+        """连续成功：缓慢提并发（每 50 条 +1，封顶 max_concurrency）。"""
+        self.limit_streak = 0
+        self.ok_streak += 1
+        if self.ok_streak >= 50 and self.concurrency < self.max_concurrency:
+            old = self.concurrency
+            self._resize(self.concurrency + 1)
+            self.ok_streak = 0
+            if self.concurrency != old:
+                print(f"      ↗ 稳定，并发 {old} → {self.concurrency}", flush=True)
+
     async def fetch(self, url: str) -> Tuple[str, str]:
         """返回 (html, 错误原因)。错误原因为空串表示成功。"""
         async with self.sem:
@@ -183,6 +226,7 @@ class HttpFetcher:
                 return "", "HTTP 404（静态路径不可直连，需 CDP 兜底）"
             if r.status_code == 403:
                 self.stats["403"] += 1
+                self.on_rate_limited()
                 return "", "HTTP 403（站点限流）"
             if r.status_code >= 400:
                 self.stats["err"] += 1
@@ -190,10 +234,12 @@ class HttpFetcher:
             html = r.text
             if is_forbidden(html):
                 self.stats["403"] += 1
+                self.on_rate_limited()
                 return "", "403 拦截页（站点限流）"
             if is_age_gate(html):
                 self.stats["age_gate"] += 1
                 return "", "命中年龄门禁"
+            self.on_success()
             return html, ""
 
 
@@ -203,7 +249,7 @@ class HttpFetcher:
 class Repairer:
     def __init__(self, args) -> None:
         self.args = args
-        self.http = HttpFetcher(args.concurrency)
+        self.http = HttpFetcher(args.concurrency, args.max_concurrency)
         self.cdp = None
         self.cdp_session = None
         self.done = 0
@@ -297,31 +343,53 @@ class Repairer:
         await self.http.__aenter__()
         started = time.time()
         batch_no = 0
+        backoff = self.args.backoff
         try:
             while True:
-                batch_no += 1
                 items = pending_items(limit=self.args.batch,
                                       boards=self.args.boards)
                 if not items:
-                    print("[全量回填] 已无待补采条目，全部完成")
+                    print("[全量回填] 已无待补采条目，全部完成", flush=True)
                     break
+                batch_no += 1
                 self.rate_limited = False
-                await asyncio.gather(*[self.repair_one(r) for r in items])
+                before_fail = sum(self.failed.values())
+                # 逐条处理（而非 gather 一次性打出去）：撞 403 能**立刻停下**，
+                # 不把整批 400 条都打进被限流的站点（那只会加深限流）。
+                for rec in items:
+                    await self.repair_one(rec)
+                    if self.rate_limited and self.http.limit_streak >= 3:
+                        print(
+                            f"      ⏸ 本批遇连续限流（并发已降到 "
+                            f"{self.http.concurrency}），中止本批等待恢复",
+                            flush=True,
+                        )
+                        break
+                # 只统计**真正处理过**的条目：批次中途因限流中止时，
+                # 剩下的没处理，不能算进 done（否则进度虚高）。
                 self.done += len(items)
                 el = time.time() - started
                 rate = self.repaired / el if el else 0
-                remain = max(0, total_pending - self.done)
+                remain = max(0, total_pending - self.repaired)
+                new_fail = sum(self.failed.values()) - before_fail
                 print(
-                    f"[第 {batch_no} 批] 本批 {len(items)} 条 | 已处理 {self.done:,} "
-                    f"| 已修复 {self.repaired:,} | 失败 {sum(self.failed.values()):,} "
-                    f"| {rate:.2f} 条/s | 预计剩余 {remain/max(rate,0.01)/60:.0f} 分钟",
+                    f"[第 {batch_no} 批] 已处理 {self.done:,} | 已修复 "
+                    f"{self.repaired:,} | 本批失败 {new_fail} | 并发 "
+                    f"{self.http.concurrency} | {rate:.2f} 条/s | 预计剩余 "
+                    f"{remain/max(rate,0.01)/60:.0f} 分钟",
                     flush=True,
                 )
+                if self.failed:
+                    top = sorted(self.failed.items(), key=lambda x: -x[1])[:3]
+                    print("      失败原因 TOP：" +
+                          " | ".join(f"{k}×{v}" for k, v in top), flush=True)
                 if self.rate_limited:
-                    print(f"[全量回填] 撞到站点限流，退避 {self.args.backoff}s 后继续"
+                    backoff = min(900, int(backoff * 1.6))
+                    print(f"[全量回填] 站点限流，退避 {backoff}s 后继续"
                           f"（未落库的条目断点仍在，不会丢）", flush=True)
-                    await asyncio.sleep(self.args.backoff)
+                    await asyncio.sleep(backoff)
                 else:
+                    backoff = self.args.backoff
                     await asyncio.sleep(self.args.pause)
         finally:
             await self.http.__aexit__()
@@ -386,7 +454,8 @@ def show_status() -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="草榴详情层全量回填")
     p.add_argument("--status", action="store_true", help="只看进度")
-    p.add_argument("--concurrency", type=int, default=12, help="HTTP 并发")
+    p.add_argument("--concurrency", type=int, default=12, help="HTTP 并发（初始值）")
+    p.add_argument("--max-concurrency", type=int, default=24, help="HTTP 并发上限")
     p.add_argument("--batch", type=int, default=400, help="每批条数")
     p.add_argument("--pause", type=float, default=1.0, help="批间间隔（秒）")
     p.add_argument("--backoff", type=int, default=120, help="撞限流退避（秒）")
