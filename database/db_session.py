@@ -118,6 +118,11 @@ def get_async_engine(db_type: str = None):
         # 防止 scheduler tick 报 asyncpg.ConnectionDoesNotExistError。
         pool_pre_ping=True,
         pool_recycle=1800,
+        # SQLite 写锁等待：默认 5s 太短 —— 详情补采可能**多进程并行**
+        # （HTTP 通道 + CDP 通道各跑一个），写同一份 sqlite 库会撞锁。
+        # 撞锁报 "database is locked" 会让这一批条目白跑（断点仍在、下轮重试，
+        # 但白跑一轮）。给 60s 让并发写串行化即可（写事务本身都是毫秒级 UPDATE）。
+        **({"connect_args": {"timeout": 60}} if db_type == "sqlite" else {}),
     )
     _engines[db_type] = engine
     return engine

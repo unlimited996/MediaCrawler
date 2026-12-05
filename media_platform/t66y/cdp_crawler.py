@@ -841,6 +841,9 @@ class T66yCdpCrawler:
                 )
                 return 0, e
 
+        #: 本进程内确认「抓不动」的条目（详情页解析不出正文等）。
+        #: 只在本次任务里排除，任务结束后下轮仍可重试（可能站点临时异常）。
+        self._failed_keys: set = set()
         while True:
             if limit and done >= limit:
                 break
@@ -850,6 +853,7 @@ class T66yCdpCrawler:
                 pending = await store.pending_content_items(
                     db, limit=batch, newest_first=newest_first,
                     category_fids=category_fids,
+                    exclude_keys=list(self._failed_keys),
                 )
             if not pending:
                 break
@@ -869,8 +873,11 @@ class T66yCdpCrawler:
                     if ok:
                         await self._on_success()
                     if isinstance(exc, ContentParseError):
+                        # 记入本进程失败集合，后续轮次不再选它：
+                        # 否则它每轮都被立刻选中 → 反复重试堵死整批。
+                        self._failed_keys.add(str(rec.get("item_key")))
                         utils.logger.warning(
-                            f"[t66y-cdp] 详情补采解析失败（保留待重试）"
+                            f"[t66y-cdp] 详情补采解析失败（本次任务不再重试）"
                             f"tid={rec.get('item_key')}：{exc}"
                         )
                     done += ok
@@ -928,11 +935,14 @@ class T66yCdpCrawler:
                 await self._on_rate_limited()
                 return done, e
             except ContentParseError as e:
-                # 解析不到正文 → 不落库（content_text 保持 NULL），
-                # 下一轮还会选中它重试。
+                # 解析不到正文 → 不落库（content_text 保持 NULL）。
+                # ⚠️ 必须记入失败集合：否则它每轮都被立刻选中 → 反复重试，
+                #    把整批堵死（实测一个坏条目连续两轮各卡 3 分钟）。
                 self.stats.items_failed += 1
+                self._failed_keys.add(str(rec["item_key"]))
                 utils.logger.warning(
-                    f"[t66y-cdp] 详情补采解析失败（保留待重试）tid={rec['item_key']}：{e}"
+                    f"[t66y-cdp] 详情补采解析失败（本次任务不再重试）"
+                    f"tid={rec['item_key']}：{e}"
                 )
             except Exception as e:  # noqa: BLE001
                 self.stats.items_failed += 1

@@ -356,6 +356,7 @@ class T66yCdpStore:
         limit: int = 200,
         newest_first: bool = True,
         category_fids: Optional[Sequence[int]] = None,
+        exclude_keys: Optional[Sequence[str]] = None,
     ) -> List[Dict[str, Any]]:
         """取**还没抓完详情**的帖子（详情层补采用）。
 
@@ -388,6 +389,14 @@ class T66yCdpStore:
         )
         if category_fids:
             cond = cond & T66yCdpItem.category_fid.in_(list(category_fids))
+        # 排除本进程里已经确认「抓不动」的条目（详情页解析不出正文等）。
+        # 不排除的话：失败条目仍留在待补采集合里，下一轮又被立刻选中 →
+        # 同一个坏条目反复重试，把整批堵死（实测 tid=7534693 连续两轮
+        # 各卡 3 分钟，整轮 180 条里只推进了它前面那点）。
+        if exclude_keys:
+            keys = [str(k) for k in exclude_keys if str(k)]
+            if keys:
+                cond = cond & T66yCdpItem.item_key.notin_(keys)
         # 排序：**没抓过正文的优先**，其次按发帖时间倒序（先补近期）。
         # 为什么分两档：待补采集合里混着两类 ——
         #   ① 详情从没抓过（content_text 为空）→ 必须抓，覆盖面靠它；

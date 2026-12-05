@@ -250,3 +250,25 @@ def test_pending_content_items_prioritises_missing_content() -> None:
     assert all(r[1] == 1 for r in rows), (
         f"前 5 条应全是「没正文」的（没正文优先）：{rows}"
     )
+
+
+def test_pending_content_items_can_exclude_failed_keys() -> None:
+    """pending_content_items 必须支持排除「本次任务已确认抓不动」的条目。
+
+    回归防护（2026-12-06 实测踩过）：
+      详情解析失败的条目 content_text 仍是 NULL → 仍留在待补采集合里 →
+      下一轮**立刻**又被选中 → 同一个坏条目反复重试，把整批堵死
+      （实测 tid=7534693 连续两轮各卡 3 分钟，整轮只推进了它前面那点）。
+    """
+    import inspect
+
+    from media_platform.t66y.store_cdp import T66yCdpStore
+
+    sig = inspect.signature(T66yCdpStore.pending_content_items)
+    assert "exclude_keys" in sig.parameters, (
+        f"pending_content_items 必须有 exclude_keys 参数，实际：{sig}"
+    )
+    src = inspect.getsource(T66yCdpStore.pending_content_items)
+    assert "exclude_keys" in src and "notin_" in src, (
+        "必须真的把 exclude_keys 用到查询条件里（notin_）"
+    )

@@ -58,7 +58,8 @@ DB_PATH = os.path.join(ROOT, "database", "sqlite_tables.db")
 # ---------------------------------------------------------------------------
 # 待补采清单
 # ---------------------------------------------------------------------------
-def pending_items(limit: int = 0, boards: Optional[Sequence[int]] = None) -> List[Dict[str, Any]]:
+def pending_items(limit: int = 0, boards: Optional[Sequence[int]] = None,
+                  exclude: Optional[Sequence[str]] = None) -> List[Dict[str, Any]]:
     """取还没抓完详情的条目。
 
     判据与 store_cdp.pending_content_items 一致：
@@ -79,6 +80,13 @@ def pending_items(limit: int = 0, boards: Optional[Sequence[int]] = None) -> Lis
     if boards:
         sql += " AND category_fid IN (%s)" % ",".join("?" * len(boards))
         args.extend(boards)
+    if exclude:
+        keys = [str(k) for k in exclude if str(k)]
+        if keys:
+            # 排除本次任务已确认「抓不动」的条目 —— 否则它每轮都被立刻选中，
+            # 反复重试把整批堵死。
+            sql += " AND item_key NOT IN (%s)" % ",".join("?" * len(keys))
+            args.extend(keys)
     sql += " ORDER BY (content_text IS NULL) DESC, published_ts DESC"
     if limit:
         sql += " LIMIT ?"
@@ -257,6 +265,8 @@ class Repairer:
         self.failed: Dict[str, int] = {}
         self.failed_samples: List[str] = []
         self.rate_limited = False
+        #: 本次任务已确认「抓不动」的条目（后续轮次不再选）
+        self.failed_keys: set = set()
 
     # -- 单条 ---------------------------------------------------------
     async def repair_one(self, rec: Dict[str, Any]) -> None:
@@ -327,7 +337,9 @@ class Repairer:
         self.http.stats["ok"] += 1
         self.repaired += 1
 
-    def _fail(self, reason: str) -> None:
+    def _fail(self, reason: str, rec: Optional[Dict[str, Any]] = None) -> None:
+        if rec is not None:
+            self.failed_keys.add(str(rec.get("item_key")))
         key = reason.split("（")[0].split(" ")[0][:40]
         self.failed[key] = self.failed.get(key, 0) + 1
         if len(self.failed_samples) < 12:
@@ -347,7 +359,8 @@ class Repairer:
         try:
             while True:
                 items = pending_items(limit=self.args.batch,
-                                      boards=self.args.boards)
+                                      boards=self.args.boards,
+                                      exclude=list(self.failed_keys))
                 if not items:
                     print("[全量回填] 已无待补采条目，全部完成", flush=True)
                     break
@@ -384,7 +397,11 @@ class Repairer:
                     print("      失败原因 TOP：" +
                           " | ".join(f"{k}×{v}" for k, v in top), flush=True)
                 if self.rate_limited:
-                    backoff = min(900, int(backoff * 1.6))
+                    # 退避封顶 300s（不是 900s）：站点限流是**间歇性放行**，
+                    # 恢复后若还要空等 15 分钟纯属浪费 —— 封顶 300s 能让恢复
+                    # 后最快 5 分钟内被发现；同时 300s 一次探测足够轻，
+                    # 不会像密集重试那样加深限流。
+                    backoff = min(300, int(backoff * 1.6))
                     print(f"[全量回填] 站点限流，退避 {backoff}s 后继续"
                           f"（未落库的条目断点仍在，不会丢）", flush=True)
                     await asyncio.sleep(backoff)
