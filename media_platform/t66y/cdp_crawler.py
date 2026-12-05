@@ -1145,20 +1145,22 @@ class T66yCdpCrawler:
                         f"（站点限制：游客最多翻 100 页），该板块公开可访问部分已抓完"
                     )
                     async with store.session() as db_end:
+                        await self._set_cursor(
+                            store, db_end, board.fid,
+                            last_page=last_done, list_complete=True,
+                        )
                         if db_end is not None:
-                            await store.set_page_cursor(
-                                db_end, board.fid, last_page=last_done, list_complete=True
-                            )
                             await db_end.commit()
                     break
                 utils.logger.info(
                     f"[t66y-cdp] fid={board.fid} 第 {page_no} 页无内容，列表翻完"
                 )
                 async with store.session() as db_end:
+                    await self._set_cursor(
+                        store, db_end, board.fid,
+                        last_page=last_done, list_complete=True,
+                    )
                     if db_end is not None:
-                        await store.set_page_cursor(
-                            db_end, board.fid, last_page=last_done, list_complete=True
-                        )
                         await db_end.commit()
                 break
             # ---- 分页失效检测 ----
@@ -1176,10 +1178,11 @@ class T66yCdpCrawler:
                         f"（连续 {repeat_hits} 次，{len(page_keys)} 帖），判定分页已无新内容，停止"
                     )
                     async with store.session() as db_end:
+                        await self._set_cursor(
+                            store, db_end, board.fid,
+                            last_page=last_done, list_complete=True,
+                        )
                         if db_end is not None:
-                            await store.set_page_cursor(
-                                db_end, board.fid, last_page=last_done, list_complete=True
-                            )
                             await db_end.commit()
                     break
             else:
@@ -1206,10 +1209,10 @@ class T66yCdpCrawler:
                             f"[t66y-cdp] fid={board.fid} 已达本轮上限 "
                             f"{self.max_items_per_category} 条，停止翻页"
                         )
+                        await self._set_cursor(
+                            store, db, board.fid, last_page=last_done
+                        )
                         if db is not None:
-                            await store.set_page_cursor(
-                                db, board.fid, last_page=last_done
-                            )
                             await db.commit()
                         return
                     # 黑名单命中 → 直接跳过，不再进详情页（省掉一次网络往返）
@@ -1227,10 +1230,10 @@ class T66yCdpCrawler:
                                 f"[t66y-cdp] fid={board.fid} 连续 {known_streak} 条已是最新"
                                 f"（第 {page_no} 页），判定增量到头，停止翻页"
                             )
+                            await self._set_cursor(
+                                store, db, board.fid, last_page=last_done
+                            )
                             if db is not None:
-                                await store.set_page_cursor(
-                                    db, board.fid, last_page=last_done
-                                )
                                 await db.commit()
                             return
                         continue
@@ -1248,9 +1251,34 @@ class T66yCdpCrawler:
                         )
                 # 本页处理完 → 推进断点（中断后从下一页继续）并提交本页数据
                 last_done = page_no
+                await self._set_cursor(store, db, board.fid, last_page=last_done)
                 if db is not None:
-                    await store.set_page_cursor(db, board.fid, last_page=last_done)
                     await db.commit()
+
+    async def _set_cursor(
+        self, store, db, fid: int, *, last_page: int, list_complete: bool = False
+    ) -> None:
+        """更新翻页断点 —— **增量模式一律不写**。
+
+        为什么增量不能写断点（2026-12-06 实测踩过）：
+          * 增量从第 1 页开始扫，只翻几页就「到头」，此时 ``last_done`` 是个
+            很小的数（本轮扫过的页数）。写回去等于**把该板块全量抓取攒下的
+            last_page 覆盖成 0~3**；
+          * 于是之后跑全量时 ``start_page = last_page+1`` 又从第 4 页重来，
+            而全量跑到第 101 页（游客权限墙）会把 last_page 设成 100 并标
+            list_complete —— **增量与全量互相破坏断点**，表现为
+            「怎么跑都拿不到完整数据」；
+          * 实测生产库 fid=2 有 9131 条（全量早该到第 91 页左右），
+            last_page 却被增量跑重置成 3。
+        增量只是「扫新帖」，不推进全量断点 —— 断点只由全量模式维护。
+        """
+        if self.incremental:
+            return
+        if db is None:
+            return
+        await store.set_page_cursor(
+            db, fid, last_page=last_page, list_complete=list_complete
+        )
 
     async def _crawl_item(
         self, session: CdpBrowserSession, store, board: Board, item: ThreadItem,

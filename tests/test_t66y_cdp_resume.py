@@ -687,3 +687,59 @@ def test_adaptive_interval_shrinks_on_success_and_grows_on_403() -> None:
     start, after_ok, after_403 = asyncio.run(_go())
     assert after_ok < start, f"连续成功后间隔应变小：{start} → {after_ok}"
     assert after_403 > after_ok, f"撞 403 后间隔应变大：{after_ok} → {after_403}"
+
+
+def test_incremental_mode_never_writes_page_cursor() -> None:
+    """增量模式**不得**写翻页断点（last_page / list_complete）。
+
+    回归防护（2026-12-06 实测踩过）：
+      * 增量从第 1 页扫、只翻几页就「到头」，此时 last_done 是个很小的数；
+      * 写回去等于把该板块**全量**攒下的 last_page 覆盖成 0~3；
+      * 全量跑到第 101 页（游客权限墙）又会写 last_page=100 + list_complete，
+        两者互相破坏 → 表现为「怎么跑都拿不到完整数据」；
+      * 实测生产库 fid=2 有 9131 条（全量早该到第 91 页左右），
+        last_page 却被增量跑重置成 3。
+    断点只由全量模式维护。
+    """
+    import asyncio
+
+    from media_platform.t66y.cdp_crawler import T66yCdpCrawler
+
+    calls = []
+
+    class FakeStore:
+        async def set_page_cursor(self, db, fid, *, last_page, list_complete=False):
+            calls.append((fid, last_page, list_complete))
+
+    async def _go(incremental):
+        crawler = T66yCdpCrawler(
+            board_fids=[2], include_content=False, incremental=incremental,
+            store=FakeStore(),
+        )
+        await crawler._set_cursor(FakeStore(), object(), 2, last_page=7,
+                                  list_complete=True)
+        return calls
+
+    calls.clear()
+    asyncio.run(_go(incremental=True))
+    assert calls == [], f"增量模式不得写断点，实际写了：{calls}"
+
+    calls.clear()
+    asyncio.run(_go(incremental=False))
+    assert len(calls) == 1, f"全量模式必须写断点，实际：{calls}"
+    assert calls[0] == (2, 7, True)
+
+
+def test_start_page_for_incremental_always_page_one() -> None:
+    """增量必须从第 1 页开始 —— 新帖只在列表最前面。
+
+    回归防护：从 last_page+1 续抓等于永远看不到新帖
+    （2026-12-06 实测整轮 20s 抓 0 条、11 个板块全被判「已翻完」）。
+    """
+    from media_platform.t66y.cdp_crawler import start_page_for
+
+    assert start_page_for(True, {"last_page": 100}) == 1
+    assert start_page_for(True, {}) == 1
+    # 全量仍按断点续抓
+    assert start_page_for(False, {"last_page": 100}) == 101
+    assert start_page_for(False, {}) == 1
