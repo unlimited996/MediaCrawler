@@ -153,9 +153,17 @@ class HttpFetcher:
     撞 403 → 并发减半 + 退避；连续成功 → 缓慢回升。
     """
 
-    def __init__(self, concurrency: int = 12, max_concurrency: int = 24) -> None:
+    def __init__(self, concurrency: int = 12, max_concurrency: int = 24,
+                 min_interval: float = 0.0) -> None:
         self.concurrency = max(1, concurrency)
         self.max_concurrency = max(1, max_concurrency)
+        #: **全局最小请求间隔**（秒）：两次请求之间的最小间隔，
+        #: 跨所有 worker 生效（不是每个 worker 各自限速）。
+        #: 低速抓取的核心 —— 站点是 IP 级配额，高频即使没立刻 403 也会
+        #: 持续消耗配额、把冷却窗口越拖越长。
+        self.min_interval = max(0.0, float(min_interval))
+        self._next_at = 0.0
+        self._interval_lock = asyncio.Lock()
         self.sem = asyncio.Semaphore(self.concurrency)
         self.client: Optional[Any] = None
         self._helper = T66yClient()
@@ -165,6 +173,18 @@ class HttpFetcher:
         self.ok_streak = 0
         #: 连续撞 403 的次数（用来加长退避）
         self.limit_streak = 0
+
+    async def _throttle(self) -> None:
+        """全局节流：保证两次请求之间至少 min_interval 秒。"""
+        if not self.min_interval:
+            return
+        async with self._interval_lock:
+            now = time.monotonic()
+            wait = self._next_at - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+                now = time.monotonic()
+            self._next_at = now + self.min_interval
 
     async def __aenter__(self) -> "HttpFetcher":
         import httpx
@@ -229,6 +249,7 @@ class HttpFetcher:
     async def fetch(self, url: str) -> Tuple[str, str]:
         """返回 (html, 错误原因)。错误原因为空串表示成功。"""
         async with self.sem:
+            await self._throttle()
             try:
                 r = await self.client.get(url)
             except Exception as e:  # noqa: BLE001
@@ -262,7 +283,8 @@ class HttpFetcher:
 class Repairer:
     def __init__(self, args) -> None:
         self.args = args
-        self.http = HttpFetcher(args.concurrency, args.max_concurrency)
+        self.http = HttpFetcher(args.concurrency, args.max_concurrency,
+                                 args.min_interval)
         self.cdp = None
         self.cdp_session = None
         self.done = 0
@@ -272,6 +294,8 @@ class Repairer:
         self.rate_limited = False
         #: 本次任务已确认「抓不动」的条目（后续轮次不再选）
         self.failed_keys: set = set()
+        #: 是否因连续限流而熔断停止
+        self.stopped_by_limit = False
 
     # -- 单条 ---------------------------------------------------------
     async def repair_one(self, rec: Dict[str, Any]) -> None:
@@ -361,6 +385,8 @@ class Repairer:
         started = time.time()
         batch_no = 0
         backoff = self.args.backoff
+        #: 连续撞限流的轮数（熔断判据）
+        limit_rounds = 0
         try:
             while True:
                 items = pending_items(limit=self.args.batch,
@@ -407,10 +433,24 @@ class Repairer:
                     # 继续高频请求只会不断延长它。600s 一次探测足够轻，
                     # 又能在恢复后 10 分钟内被发现。
                     backoff = min(600, int(backoff * 1.6))
-                    print(f"[全量回填] 站点限流，退避 {backoff}s 后继续"
+                    limit_rounds += 1
+                    # 熔断：持续限流就**停止**——继续高频请求只会不断延长
+                    # 站点的 IP 级冷却（实测冷却需 30 分钟~2 小时），而且是
+                    # 在拿请求量换零产出。此时停下并报告，由人决定何时再跑。
+                    if self.args.max_limit_rounds and limit_rounds >= self.args.max_limit_rounds:
+                        print("\n" + "!" * 64)
+                        print(f"[全量回填] 已连续 {limit_rounds} 轮遭遇站点限流(403)，"
+                              f"按熔断策略**停止请求**（避免持续高频请求继续加重冷却）")
+                        print("[全量回填] 站点限制：IP 级配额，冷却恢复通常需 30 分钟~2 小时；"
+                              "断点已保存，稍后重跑即可续抓")
+                        print("!" * 64, flush=True)
+                        self.stopped_by_limit = True
+                        break
+                    print(f"[全量回填] 站点限流（第 {limit_rounds} 轮），退避 {backoff}s 后重试"
                           f"（未落库的条目断点仍在，不会丢）", flush=True)
                     await asyncio.sleep(backoff)
                 else:
+                    limit_rounds = 0
                     backoff = self.args.backoff
                     await asyncio.sleep(self.args.pause)
         finally:
@@ -442,6 +482,9 @@ class Repairer:
         # 复核库里还剩多少没抓到
         left = len(pending_items(limit=0, boards=self.args.boards))
         print(f"  复核：仍待补采    {left:,}")
+        if self.stopped_by_limit:
+            print("  ⚠️ 本次因连续站点限流而**熔断停止**（未完成的条目断点已保存，"
+                  "可稍后重跑续抓）")
         print("=" * 62)
 
 
@@ -492,6 +535,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--status", action="store_true", help="只看进度")
     p.add_argument("--concurrency", type=int, default=12, help="HTTP 并发（初始值）")
     p.add_argument("--max-concurrency", type=int, default=24, help="HTTP 并发上限")
+    p.add_argument("--min-interval", type=float, default=0.0,
+                   help="两次请求之间的最小间隔（秒，跨所有 worker 生效）")
+    p.add_argument("--max-limit-rounds", type=int, default=0,
+                   help="连续多少轮撞限流就**停止**并报告（0=不限，一直重试）")
     p.add_argument("--batch", type=int, default=400, help="每批条数")
     p.add_argument("--pause", type=float, default=1.0, help="批间间隔（秒）")
     p.add_argument("--backoff", type=int, default=120, help="撞限流退避（秒）")
