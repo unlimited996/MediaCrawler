@@ -340,7 +340,16 @@ class CrawlerManager:
             return False
 
         # Build command line arguments
-        cmd = self._build_command(config)
+        try:
+            cmd = self._build_command(config)
+        except ValueError as e:
+            # 平台不支持（如 t66y）这类配置错误：落一条日志 + 明确错因，
+            # 让路由返回 400 而不是 500，也不要把错误甩进子进程。
+            entry = self._create_log_entry(str(e), "error")
+            await self._push_log(entry)
+            self.status = "error"
+            self.last_error = str(e)
+            return {"mode": "error", "message": str(e)}
 
         # Log start information
         entry = self._create_log_entry(f"Starting crawler: {' '.join(cmd)}", "info")
@@ -695,6 +704,15 @@ class CrawlerManager:
         既慢（几十秒），又可能和项目 venv 的依赖版本不一致。
         """
         import sys
+
+        # 兜底防线：t66y 没有 main.py 平台实现，构造出 `--platform t66y` 只会在
+        # 子进程里被 typer 拒掉（退出码 1，日志还看不出所以然）。路由层已拦，
+        # 这里再拦一次，防止队列/内部调用绕过 HTTP 校验。
+        from constant.platforms import is_t66y
+
+        if is_t66y(getattr(config.platform, "value", str(config.platform))):
+            raise ValueError(
+                "t66y（草榴社区）不走 main.py，请用 /t66y/cdp/crawl 或定时任务触发")
 
         cmd = [sys.executable, "main.py"]
 

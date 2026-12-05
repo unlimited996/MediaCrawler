@@ -23,8 +23,8 @@
     "config": "CONFIG",
     "queue": "QUEUE",
     "stanceTags": "Stance Tags",
-    "t66y": "T66Y Forum",
-    "t66yCdp": "T66Y CDP"
+    "t66y": "T66Y (HTTP)",
+    "t66yCdp": "T66Y Forum"
   },
   "action": {
     "loading": "Loading...",

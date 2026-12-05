@@ -28,6 +28,8 @@ from types import SimpleNamespace
 from typing import Iterable, Optional, Sequence, Type, TypeVar
 
 import typer
+
+from constant.platforms import is_t66y
 from typing_extensions import Annotated
 
 import config
@@ -35,6 +37,17 @@ from tools.utils import str2bool
 
 
 EnumT = TypeVar("EnumT", bound=Enum)
+
+
+def _argv_platform(argv: Sequence[str]) -> str:
+    """从原始 argv 里取出 --platform 的值（typer 解析前用）。"""
+    for idx, item in enumerate(argv):
+        if item == "--platform" and idx + 1 < len(argv):
+            return argv[idx + 1]
+        if item.startswith("--platform="):
+            return item.split("=", 1)[1]
+    return ""
+
 
 
 class PlatformEnum(str, Enum):
@@ -154,6 +167,19 @@ def _normalize_tieba_creator_url(value: str) -> str:
 
 async def parse_cmd(argv: Optional[Sequence[str]] = None):
     """Parse command line arguments using Typer."""
+
+    # t66y 不走 main.py：拦在 typer 解析之前，给出可执行的指引，
+    # 而不是让它抛 `'t66y' is not one of 'xhs', ...` 这种看不出怎么修的错误。
+    argv_list = list(argv) if argv is not None else sys.argv[1:]
+    if is_t66y(_argv_platform(argv_list)):
+        typer.echo(
+            "[错误] t66y（草榴社区）不走 main.py 平台框架，--platform t66y 无效。\n"
+            "  命令行：python -m tools.t66y_cdp_cli --boards 2,15\n"
+            "  WebUI ：定时任务里建 platform=t66y、类型=板块 的任务后触发\n"
+            "  （抓取节奏 / 全量增量 / 停止都由定时任务统一管理）",
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
     app = typer.Typer(add_completion=False)
 

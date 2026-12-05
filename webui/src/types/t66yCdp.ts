@@ -90,9 +90,12 @@ export interface T66yCdpOverview {
 
 export interface T66yCdpCrawlStatus {
   running: boolean
-  pid?: number | null
+  /** queued / running / success / failed / timeout / skipped / idle / no_task */
+  status?: string
+  task_id?: number | null
+  run_id?: number | null
   started_at?: string | null
   finished_at?: string | null
-  returncode?: number | null
-  cmd?: string | null
+  duration_ms?: number | null
+  error?: string | null
 }

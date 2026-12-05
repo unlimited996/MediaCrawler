@@ -891,14 +891,14 @@ export const t66yCdpApi = {
   }>('/t66y/cdp/items', { params }),
   /** 条目详情（完整正文） */
   item: (id: number) => api.get<T66yCdpItem>(`/t66y/cdp/items/${id}`),
-  /** 触发一次 CDP 抓取（子进程执行） */
-  startCrawl: (params: {
-    boards?: string
-    max_categories?: number
-    max_items?: number
-    list_only?: boolean
-  } = {}) => api.post<{ status: string; pid: number; cmd: string; log_file: string; note?: string }>(
-    '/t66y/cdp/crawl', {}, { params }),
+  /** 触发一次抓取（委托定时任务，节奏/范围由任务配置决定） */
+  startCrawl: () => api.post<{
+    status: string
+    run_id?: number | null
+    task_id?: number
+    message?: string
+    log_file?: string
+  }>('/t66y/cdp/crawl'),
   /** 抓取进程状态 */
   crawlStatus: () => api.get<T66yCdpCrawlStatus>('/t66y/cdp/crawl/status'),
   /** 抓取进程实时输出 */

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  ChevronDown, ChevronRight, ExternalLink, FolderTree, Image as ImageIcon, Loader2, Magnet,
+  ChevronDown, ChevronRight, ExternalLink, FolderTree, Image as ImageIcon, Magnet,
   Play, RefreshCw, ScrollText, Search, Trash2, X,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { t66yCdpApi } from '@/lib/api'
 import type {
   T66yCdpCateGroup, T66yCdpItem, T66yCdpOverview,
@@ -331,11 +332,28 @@ export function T66yCdpView() {
   })
 
   const crawlM = useMutation({
-    mutationFn: async () => (await t66yCdpApi.startCrawl({ max_categories: 3, max_items: 5 })).data,
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['t66yCdpCrawlStatus'] }),
+    mutationFn: async () => (await t66yCdpApi.startCrawl()).data,
+    onSuccess: (res) => {
+      if (res?.message) toast.info(res.message)
+      qc.invalidateQueries({ queryKey: ['t66yCdpCrawlStatus'] })
+    },
+    onError: (err: any) => {
+      const detail = err?.response?.data?.detail || err?.message || '触发抓取失败'
+      toast.error(String(detail))
+    },
   })
 
   const running = Boolean(statusQ.data?.running)
+  // 抓取结束（running true→false）后刷新列表，避免手动点刷新
+  const prevRunning = useRef(running)
+  useEffect(() => {
+    if (prevRunning.current && !running) {
+      qc.invalidateQueries({ queryKey: ['t66yCdpItems'] })
+      qc.invalidateQueries({ queryKey: ['t66yCdpCateGroups'] })
+      qc.invalidateQueries({ queryKey: ['t66yCdpOverview'] })
+    }
+    prevRunning.current = running
+  }, [running, qc])
   const total = itemsQ.data?.total ?? 0
   const totalPages = Math.max(1, Math.ceil(total / 20))
   const cateGroups = (cateQ.data?.groups ?? []) as T66yCdpCateGroup[]
@@ -378,7 +396,7 @@ export function T66yCdpView() {
       <div className="flex flex-shrink-0 flex-wrap items-center gap-3 border-b border-cyber-border-subtle px-4 py-2">
         <div className="flex items-center gap-1.5">
           <FolderTree className="h-4 w-4 text-cyber-neon-cyan" />
-          <span className="font-mono text-sm font-bold text-cyber-text-primary">草榴社区 · CDP 抓取</span>
+          <span className="font-mono text-sm font-bold text-cyber-text-primary">草榴社区</span>
           <span className="text-[11px] font-mono text-cyber-text-muted">can.tcp.pp.ua</span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -398,15 +416,11 @@ export function T66yCdpView() {
             type="button"
             disabled={running || crawlM.isPending}
             onClick={() => crawlM.mutate()}
-            title="用本机浏览器（CDP）抓取站点数据；首次连接时 Chrome 会弹出远程调试确认框"
+            title="触发一次抓取；抓取节奏、全量/增量与分类范围由定时任务配置决定"
             className="inline-flex items-center gap-1 rounded border border-cyber-neon-cyan/40 px-2 py-1 text-[11px] font-mono text-cyber-neon-cyan hover:bg-cyber-neon-cyan/10 disabled:opacity-50"
           >
-            {running || crawlM.isPending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Play className="h-3.5 w-3.5" />
-            )}
-            {running ? '抓取中…' : 'CDP 抓取'}
+            <Play className="h-3.5 w-3.5" />
+            抓取
           </button>
         </div>
       </div>
@@ -489,7 +503,7 @@ export function T66yCdpView() {
                 })}
                 {!cateGroups.length && (
                   <div className="px-2 py-3 text-center text-[11px] font-mono text-cyber-text-muted">
-                    暂无分组数据<br />点「CDP 抓取」开始采集
+                    暂无分组数据<br />点「抓取」开始采集
                   </div>
                 )}
               </div>
@@ -622,7 +636,7 @@ export function T66yCdpView() {
                   <div className="py-8 text-center text-xs font-mono text-rose-300">加载失败</div>
                 ) : !items.length ? (
                   <div className="py-8 text-center text-xs font-mono text-cyber-text-muted">
-                    暂无数据 —— 点右上角「CDP 抓取」用本机浏览器采集
+                    暂无数据 —— 点右上角「抓取」开始采集
                   </div>
                 ) : (
                   <table className="w-full table-fixed text-left text-[11px] font-mono">

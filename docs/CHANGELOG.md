@@ -5,6 +5,39 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-05] 修复：t66y 任务被塞进 main.py、日志不入控制台、按钮卡「抓取中」
+
+现象：定时任务子进程退出码 1，报错
+`typer._click.exceptions.BadParameter: Value error, 't66y' is not one of 'xhs', 'dy', ...`；
+系统控制台与任务日志都没有内容；草榴页「CDP 抓取」按钮一直转圈、其它任务不受影响。
+
+根因三条：
+1. **平台清单三处不一致**：`cmd_arg/arg.py::PlatformEnum` 没有 t66y（main.py 校验用），
+   `api/schemas/crawler.py::PlatformEnum` 有 t66y（接口用），调度器又有自己的 t66y 分支。
+   一旦 t66y 走到 `main.py --platform t66y` 就被 typer 拒掉，且错误信息完全看不出怎么修。
+2. **日志断链**：命令构造失败时 `_run_once` 直接返回，`log_tail` 为空、`on_log` 没被调用，
+   控制台与 `scheduled_task_run.log_json` 都拿不到任何内容。
+3. **状态双源**：`POST /t66y/cdp/crawl` 自己 spawn 子进程，状态只存在 API 进程内存，
+   日志只写独立文件 `logs/t66y_cdp_crawl_run.log`；与全局抓取状态、日志桥完全脱节。
+
+改动：
+- 新增 `constant/platforms.py` 作为唯一来源（`MAIN_PLATFORM_VALUES` / `T66Y_PLATFORM` /
+  `ALL_PLATFORM_VALUES`）；`cmd_arg` 与接口枚举由测试锁定不漂移。
+- `cmd_arg.parse_cmd`：解析前拦截 `--platform t66y`，直接给出「用 tools.t66y_cdp_cli
+  或定时任务」的可执行提示并退出码 2。
+- `POST /crawler/start` 与 `crawler_manager._build_command`：t66y 一律 400 / ValueError，
+  不再构造 main.py 命令；`start()` 捕获后落日志并返回明确原因。
+- `POST /t66y/cdp/crawl` 改为**委托定时任务**（`task_scheduler.enqueue_run`），
+  不再接受临时参数；`/crawl/status` 读 `scheduled_task_run`，`/crawl/log` 读共享日志桥
+  `logs/scheduler_live.jsonl` 并按任务过滤 → 控制台、任务日志、状态三者同源。
+- `profile_crawler._run_once`：命令/环境构造失败也写入 `on_log` 与 run.error，不再静默。
+- 前端 `T66yCdpView`：按钮固定文案「抓取」，去掉 spinner 与「抓取中…」；运行中仅 disabled，
+  结束（running→false）自动刷新列表；失败弹 toast。菜单与页面标题去掉 CDP 标识，
+  两个入口区分成「草榴·增量」（HTTP）与「草榴社区」（默认抓取）。
+
+验证：`tests/test_platform_registry.py`（5 例）+ `tests/test_t66y_cdp_delegate.py`（6 例）新增，
+连同既有 trace/平台/导出/S3 用例共 **51 例全绿**；`tsc -b --noEmit` 通过。
+
 ## [2026-12-05] 修复：t66y 图片 S3 备份接入自动化 + library 内网端点
 
 背景：`d369c52` 把图片入 S3 改为复用 `media_backup` 推送链路（删掉自实现的上传），

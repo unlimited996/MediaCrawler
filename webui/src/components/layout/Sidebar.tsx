@@ -143,7 +143,7 @@ export function Sidebar({ view, onViewChange, dataPlatform }: SidebarProps) {
               }`}
             >
               <ShieldCheck className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t('nav.t66y', { defaultValue: '草榴社区' })}</span>
+              <span className="hidden sm:inline">{t('nav.t66y', { defaultValue: '草榴·增量' })}</span>
             </button>
             <button
               onClick={() => onViewChange('t66y-cdp')}
@@ -152,10 +152,10 @@ export function Sidebar({ view, onViewChange, dataPlatform }: SidebarProps) {
                   ? 'bg-cyber-neon-orange text-black font-bold'
                   : 'text-cyber-text-secondary hover:text-cyber-text-primary border border-cyber-border-subtle hover:border-cyber-neon-orange/50'
               }`}
-              title="用本机浏览器（CDP）抓取的站点数据"
+              title="草榴社区抓取数据"
             >
               <FolderTree className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">{t('nav.t66yCdp', { defaultValue: '草榴·CDP' })}</span>
+              <span className="hidden sm:inline">{t('nav.t66yCdp', { defaultValue: '草榴社区' })}</span>
             </button>
             <button
               onClick={() => onViewChange('config')}

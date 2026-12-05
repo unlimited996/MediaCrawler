@@ -493,8 +493,18 @@ async def _run_once(task: Dict[str, Any], busy_wait_sec: int,
             on_log(f"预读内容索引失败（不影响执行）：{e}", "warning")
 
     # 3) 构造命令并起子进程
-    cmd = build_crawler_command(task)
-    env = await build_crawler_env(task)
+    # 命令构造/环境注入失败必须落进任务日志：否则 execute_task 只拿到一个
+    # 空 log_tail + 一句 error，控制台什么都看不到（2026-12-05 t66y 案例）。
+    try:
+        cmd = build_crawler_command(task)
+        env = await build_crawler_env(task)
+    except Exception as e:  # noqa: BLE001
+        res.status = "failed"
+        res.error = f"构造抓取命令失败：{type(e).__name__}: {e}"
+        res.finished_at = datetime.now()
+        if on_log:
+            on_log(res.error, "error")
+        return res
     timeout = int(task.get("timeout_sec") or 1800)
     if on_log:
         on_log(f"启动抓取：{' '.join(cmd[:6])} ...", "info")

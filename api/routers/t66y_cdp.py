@@ -13,9 +13,6 @@
 """
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -23,27 +20,10 @@ from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ._python_exec import (
-    child_env as _child_env,
-    pid_alive as _pid_alive,
-    python_exe as _python_exe,
-)
-
 router = APIRouter(prefix="/t66y/cdp", tags=["t66y-cdp"])
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 LOG_DIR = PROJECT_ROOT / "logs"
-RUN_LOG = LOG_DIR / "t66y_cdp_crawl_run.log"
-
-#: 运行状态（API 进程内）
-_RUN_STATE: Dict[str, Any] = {
-    "running": False,
-    "pid": None,
-    "started_at": None,
-    "finished_at": None,
-    "returncode": None,
-    "cmd": None,
-}
 
 
 async def _session():
@@ -263,97 +243,103 @@ def _parse_dt(raw: Optional[str]) -> Optional[datetime]:
 
 
 # ---------------------------------------------------------------------------
-# 触发抓取
+# 触发抓取（统一走定时任务）
 # ---------------------------------------------------------------------------
-def _pid_alive(pid: int) -> bool:
-    """进程是否还活着（Windows 下 os.kill(pid,0) 不可靠，见 _python_exec.pid_alive）。"""
-    from ._python_exec import pid_alive
+# 为什么不自己 spawn 子进程：
+#   2026-12-05 的问题——按钮自己起 `tools.t66y_cdp_cli`，日志只写
+#   logs/t66y_cdp_crawl_run.log，控制台/任务日志都看不到；状态只存在 API 进程
+#   内存里，进程换了或重启后按钮永远停在「抓取中」。
+#   现在统一委托给定时任务：日志进 scheduler_live.jsonl（控制台可见）+
+#   scheduled_task_run.log_json（任务日志可见），状态与其它平台同源。
+async def _t66y_task() -> Optional[Dict[str, Any]]:
+    """找到负责抓取的 t66y 定时任务（优先板块类型、优先启用中的）。"""
+    from api.services.task_scheduler import task_scheduler
 
-    return pid_alive(pid)
-
-
-def _run_status() -> Dict[str, Any]:
-    pid = _RUN_STATE.get("pid")
-    if _RUN_STATE.get("running") and pid:
-        if not _pid_alive(int(pid)):
-            _RUN_STATE["running"] = False
-            _RUN_STATE["finished_at"] = (
-                _RUN_STATE.get("finished_at") or datetime.now().isoformat()
-            )
-    return dict(_RUN_STATE)
+    tasks = [t for t in await task_scheduler.list_tasks()
+             if str(t.get("platform") or "") == "t66y"]
+    if not tasks:
+        return None
+    tasks.sort(key=lambda t: (not t.get("enabled"), t.get("task_type") != "board", t.get("id")))
+    return tasks[0]
 
 
 @router.post("/crawl")
-async def start_crawl(
-    boards: Optional[str] = Query(None, description="分类 fid，逗号分隔；留空=全部"),
-    max_categories: int = Query(0, ge=0, le=100),
-    max_items: int = Query(0, ge=0, le=500, description="每个分类本轮最多抓多少条，0=不限"),
-    list_only: bool = Query(False, description="只抓列表层，不进详情页"),
-):
-    """触发一次 CDP 抓取（子进程跑，不阻塞接口）。"""
-    if _run_status().get("running"):
-        raise HTTPException(status_code=400, detail="已有抓取任务在运行")
+async def start_crawl():
+    """触发一次抓取。
 
-    cmd = [_python_exe(), "-m", "tools.t66y_cdp_cli"]
-    # -u：子进程输出不缓冲，日志能实时看到（否则要等进程退出才落盘）
-    cmd.insert(1, "-u")
-    if boards:
-        cmd += ["--boards", boards]
-    if max_categories:
-        cmd += ["--max-categories", str(max_categories)]
-    if max_items:
-        cmd += ["--max-items", str(max_items)]
-    if list_only:
-        cmd += ["--list-only"]
-
-    LOG_DIR.mkdir(parents=True, exist_ok=True)
-    try:
-        out = open(RUN_LOG, "ab")
-    except OSError as e:
-        raise HTTPException(status_code=500, detail=f"无法写入日志文件：{e}")
-
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=out,
-            stderr=subprocess.STDOUT,
-            cwd=str(PROJECT_ROOT),
-            env=_child_env(),
+    抓取节奏 / 全量增量 / 分类范围一律由定时任务配置决定，这里不再接受
+    临时参数，避免「页面点一下是一种抓法、定时任务又是另一种」。
+    """
+    task = await _t66y_task()
+    if task is None:
+        raise HTTPException(
+            status_code=400,
+            detail="没有可用的草榴社区定时任务。请先在「定时任务」里新建："
+                   "平台=t66y、类型=板块、目标=板块 fid（如 2,15）。",
         )
-    except Exception as e:  # noqa: BLE001
-        out.close()
-        raise HTTPException(status_code=500, detail=f"启动抓取进程失败：{e}")
 
-    _RUN_STATE.update({
-        "running": True,
-        "pid": proc.pid,
-        "started_at": datetime.now().isoformat(),
-        "finished_at": None,
-        "returncode": None,
-        "cmd": " ".join(cmd),
-    })
+    from api.services.task_scheduler import task_scheduler
+
+    result = await task_scheduler.enqueue_run(int(task["id"]), trigger="manual")
+    status = result.get("status")
+    if status == "failed":
+        raise HTTPException(status_code=503, detail=result.get("message") or "触发失败")
     return {
-        "status": "started",
-        "pid": proc.pid,
-        "cmd": " ".join(cmd),
-        "log_file": str(RUN_LOG),
-        "note": "首次连接本机浏览器时，Chrome 会弹出「允许远程调试」确认框，需要点击允许",
+        "status": status,
+        "run_id": result.get("run_id"),
+        "task_id": task["id"],
+        "task_name": task.get("name") or "",
+        "message": result.get("message") or "",
+        "log_file": str(LOG_DIR / "scheduler_live.jsonl"),
     }
 
 
 @router.get("/crawl/status")
 async def crawl_status():
-    """抓取进程状态。"""
-    return _run_status()
+    """抓取状态：读 scheduled_task_run，不再依赖 API 进程内存。"""
+    from api.services.task_scheduler import task_scheduler
+
+    task = await _t66y_task()
+    if task is None:
+        return {"running": False, "status": "no_task", "task_id": None,
+                "run_id": None, "started_at": None, "finished_at": None,
+                "duration_ms": None, "error": None}
+
+    runs = await task_scheduler.list_runs(task_id=int(task["id"]), limit=1)
+    run = runs[0] if runs else None
+    if run is None:
+        return {"running": False, "status": "idle", "task_id": task["id"],
+                "run_id": None, "started_at": None, "finished_at": None,
+                "duration_ms": None, "error": None}
+
+    status = str(run.get("status") or "")
+    return {
+        "running": status in ("queued", "running"),
+        "status": status,
+        "task_id": task["id"],
+        "run_id": run.get("id"),
+        "started_at": run.get("started_at"),
+        "finished_at": run.get("finished_at"),
+        "duration_ms": run.get("duration_ms"),
+        "error": run.get("error_message"),
+    }
 
 
 @router.get("/crawl/log")
 async def crawl_log(limit: int = Query(200, ge=1, le=2000)):
-    """抓取进程的实时输出。"""
-    if not RUN_LOG.exists():
+    """抓取实时输出：从共享日志桥 logs/scheduler_live.jsonl 取本轮任务的行。"""
+    live = LOG_DIR / "scheduler_live.jsonl"
+    if not live.exists():
         return {"lines": []}
     try:
-        content = RUN_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = live.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"读取日志失败：{e}")
-    return {"lines": content[-limit:]}
+
+    task = await _t66y_task()
+    marker = f"[定时任务#{task['id']}]" if task else None
+    if marker:
+        matched = [ln for ln in lines if marker in ln]
+        if matched:
+            return {"lines": matched[-limit:]}
+    return {"lines": lines[-limit:]}

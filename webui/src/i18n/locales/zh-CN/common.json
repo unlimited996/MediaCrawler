@@ -23,8 +23,8 @@
     "config": "配置",
     "queue": "队列",
     "stanceTags": "态度标签库",
-    "t66y": "草榴社区",
-    "t66yCdp": "草榴·CDP"
+    "t66y": "草榴·增量",
+    "t66yCdp": "草榴社区"
   },
   "action": {
     "loading": "加载中...",
