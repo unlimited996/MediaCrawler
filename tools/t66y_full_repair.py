@@ -211,10 +211,15 @@ class HttpFetcher:
             print(f"      ↘ 撞限流，并发 {old} → {self.concurrency}", flush=True)
 
     def on_success(self) -> None:
-        """连续成功：缓慢提并发（每 50 条 +1，封顶 max_concurrency）。"""
+        """连续成功：提并发。
+
+        站点的限流是「**突然全放行**」（实测 04:37 一恢复就全通），
+        所以恢复后要能**很快**把并发拉上去 —— 每 15 条 +1（不是 50 条），
+        否则限流刚解除时只有并发 1 在跑，白白浪费窗口。
+        """
         self.limit_streak = 0
         self.ok_streak += 1
-        if self.ok_streak >= 50 and self.concurrency < self.max_concurrency:
+        if self.ok_streak >= 15 and self.concurrency < self.max_concurrency:
             old = self.concurrency
             self._resize(self.concurrency + 1)
             self.ok_streak = 0
@@ -397,11 +402,11 @@ class Repairer:
                     print("      失败原因 TOP：" +
                           " | ".join(f"{k}×{v}" for k, v in top), flush=True)
                 if self.rate_limited:
-                    # 退避封顶 300s（不是 900s）：站点限流是**间歇性放行**，
-                    # 恢复后若还要空等 15 分钟纯属浪费 —— 封顶 300s 能让恢复
-                    # 后最快 5 分钟内被发现；同时 300s 一次探测足够轻，
-                    # 不会像密集重试那样加深限流。
-                    backoff = min(300, int(backoff * 1.6))
+                    # 退避封顶 600s：限流期间要**尽量静默** —— 实测限流是
+                    # IP 级配额被打爆后的冷却（恢复需 30 分钟~2 小时），
+                    # 继续高频请求只会不断延长它。600s 一次探测足够轻，
+                    # 又能在恢复后 10 分钟内被发现。
+                    backoff = min(600, int(backoff * 1.6))
                     print(f"[全量回填] 站点限流，退避 {backoff}s 后继续"
                           f"（未落库的条目断点仍在，不会丢）", flush=True)
                     await asyncio.sleep(backoff)
@@ -451,21 +456,35 @@ def show_status() -> None:
         "AND json_extract(raw_json,'$.detail_scanned') IS NOT NULL"
     ).fetchone()[0]
     with_mag = 0
+    scanned_no_mag = 0
     for (rj,) in conn.execute(
         "SELECT raw_json FROM t66y_cdp_item WHERE raw_json IS NOT NULL"
     ):
         try:
-            if json.loads(rj).get("magnet_links"):
-                with_mag += 1
+            d = json.loads(rj)
         except Exception:  # noqa: BLE001
-            pass
+            continue
+        if d.get("magnet_links"):
+            with_mag += 1
+        elif d.get("detail_scanned"):
+            scanned_no_mag += 1
+    # 已确认详情、但正文仍为空 = 抓到了页面但没解析出正文（硬失败）
+    hard_fail = conn.execute(
+        "SELECT COUNT(*) FROM t66y_cdp_item WHERE raw_json IS NOT NULL "
+        "AND json_extract(raw_json,'$.detail_scanned') IS NOT NULL "
+        "AND (content_text IS NULL OR content_text='')"
+    ).fetchone()[0]
     conn.close()
     print("--- 草榴详情回填进度 ---")
-    print(f"  总条目            {total:,}")
+    print(f"  总条目                 {total:,}")
     print(f"  已确认详情(detail_scanned) {scanned:,}")
-    print(f"  确认有磁力        {with_mag:,}")
-    print(f"  正文仍为空        {empty:,}")
-    print(f"  仍需回填          {total - scanned:,}")
+    print(f"  确认有磁力             {with_mag:,}")
+    print(f"  已确认无磁力           {scanned_no_mag:,}")
+    print(f"  正文仍为空             {empty:,}")
+    print(f"  └ 其中硬失败(抓到页但无正文) {hard_fail:,}")
+    print(f"  仍需回填               {total - scanned:,}")
+    pct = (scanned / total * 100) if total else 0
+    print(f"  完成度                 {pct:.2f}%")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
