@@ -100,17 +100,26 @@ def test_board_type_triggers_t66y_even_without_platform() -> None:
     assert "tools.t66y_cdp_cli" in cmd
 
 
-def test_t66y_incremental_mode_adds_resume() -> None:
-    """任务 mode=incremental → --resume（从 last_page 断点续抓）。"""
+def test_t66y_incremental_mode_uses_incremental_flag() -> None:
+    """任务 mode=incremental → --incremental（第 1 页扫 + 水位线停止），不是 --resume。"""
     cmd = build_crawler_command(_task(
         platform="t66y", task_type="board", target="2", mode="incremental",
     ))
-    assert "--resume" in cmd
+    assert "--incremental" in cmd
+    assert "--resume" not in cmd, "--resume 是整板断点续抓，增量用它会永久停更"
 
 
-def test_t66y_full_mode_omits_resume() -> None:
-    """mode=full → 不加 --resume，从头翻。"""
+def test_t66y_full_mode_omits_incremental_flags() -> None:
+    """mode=full → 不加 --incremental / --resume，从头翻。"""
     cmd = build_crawler_command(_task(
         platform="t66y", task_type="board", target="2", mode="full",
     ))
-    assert "--resume" not in cmd
+    assert "--incremental" not in cmd and "--resume" not in cmd
+
+
+def test_t66y_enrich_limit_passthrough() -> None:
+    """options.enrich_limit → --enrich-limit N（补采空正文/缺磁力）。"""
+    cmd = build_crawler_command(_task(
+        platform="t66y", task_type="board", target="2", options={"enrich_limit": 5},
+    ))
+    assert "--enrich-limit" in cmd and cmd[cmd.index("--enrich-limit") + 1] == "5"

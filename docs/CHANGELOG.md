@@ -5,6 +5,41 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-06] 修复：增量抓取「20 秒空跑」+ 空正文/磁力不补 + 连接泄漏
+
+现象：定时任务 #30 连接浏览器成功、发现 16 个分类，随后每个板块都打印
+「列表已翻完（断点标记），跳过」，20 秒内「正常」结束，`items_found=0`，
+一条数据都没入库；同时日志刷 `non-checked-in connection` 警告。
+
+根因：
+1. **增量沿用了全量续抓语义**：`--resume` 读到 `list_complete=1` 就整板 return。
+   而 `list_complete` 只是「这一轮翻到过末页/权限墙」的一次性结论，被当成
+   「以后都不用抓」的永久标记 —— 新帖永远在第 1 页，于是板块永久停更。
+   （此前把 `mode=incremental` 映射成 `--resume`，等于把它变成「只跑一次全量」。）
+2. **空正文/缺磁力只靠翻页补**：`enrich_missing_content()` 早已写好却没有任何调用点，
+   深页码的空正文帖子在增量（只扫 1 页）或全量（受 max_board_pages 限制）下都碰不到。
+3. **`_crawl_category` 的 session 逃逸**：`async with store.session() as db` 结束后
+   继续用 `db` 查游标，连接已归还却仍被使用 → GC 时刷警告并掐断连接。
+
+改动：
+- `start_page_for()`：增量模式**永远从第 1 页**开始；全量续抓才用 `last_page+1`。
+- 增量水位线：本页先批量查「已完整入库」（有正文 + `detail_scanned`），命中即跳过详情页，
+  **连续 N 条（默认 20）**判定增量到头并停止；不再写 `list_complete`。
+- `store.known_complete_keys()`：批量判定，避免逐条查库。
+- `start()` 每轮先 `enrich_missing_content(max_items=enrich_limit)`（CLI 默认 20），
+  专补「空正文 / 缺磁力标记」的历史条目，与翻页解耦。
+- CLI 新增 `--incremental` / `--enrich-limit`；调度器 `mode=incremental → --incremental`
+  （不再传 `--resume`），`full → 不加标记`。
+- 修 `_crawl_category` 的 session 逃逸（游标查询单独开 session）。
+- 统计新增 `items_skipped_known` / `items_enriched`。
+
+验证：
+- 新增 `tests/test_t66y_incremental_semantics.py` 6 例（起始页策略、增量/全量分流、
+  统计字段、CLI 默认值与互斥语义）；
+- `tests/test_scheduler_t66y_command.py` 增 3 例（`--incremental` 而非 `--resume`、
+  full 不带标记、`--enrich-limit` 透传）；
+- 相关用例 **67 例全绿**。
+
 ## [2026-12-05] 修复：容器内 CDP 自启失败（无系统 Chrome）+ 移除「增量」独立页面
 
 现象：定时任务 #30 手动触发后，`ws://127.0.0.1:9223` 报 ECONNREFUSED，

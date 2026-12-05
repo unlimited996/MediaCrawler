@@ -326,6 +326,29 @@ class T66yCdpStore:
         await session.flush()
         return is_new
 
+    async def known_complete_keys(
+        self, session: AsyncSession, fid: int, item_keys: Sequence[str],
+    ) -> set:
+        """返回这批 item_key 里「已完整入库」的集合。
+
+        「完整」= 有正文 且 详情已扫过（raw_json.detail_scanned 非空）。
+        增量模式用它跳过详情页；缺任一条件（空正文 / 没扫磁力）都必须重抓，
+        否则「正文或磁力为空的旧帖」永远不会被补上。
+        """
+        keys = [str(k) for k in item_keys if str(k)]
+        if not keys:
+            return set()
+        rows = (await session.execute(
+            select(T66yCdpItem.item_key).where(
+                T66yCdpItem.category_fid == fid,
+                T66yCdpItem.item_key.in_(keys),
+                T66yCdpItem.content_text.isnot(None),
+                T66yCdpItem.content_text != "",
+                T66yCdpItem.raw_json["detail_scanned"].as_string().isnot(None),
+            )
+        )).scalars().all()
+        return {str(x) for x in rows}
+
     async def pending_content_items(
         self,
         session: AsyncSession,

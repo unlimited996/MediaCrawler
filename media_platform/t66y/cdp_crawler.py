@@ -58,6 +58,10 @@ class CdpCrawlStats:
     items_failed: int = 0
     #: 因已被用户删除而跳过的帖子数
     items_skipped_deleted: int = 0
+    #: 增量模式下「已完整入库」而跳过详情页的帖子数
+    items_skipped_known: int = 0
+    #: 本轮补采（空正文/缺磁力）成功条数
+    items_enriched: int = 0
     pages_opened: int = 0
     #: 抓取失败的页数（网络/解析异常）
     pages_failed: int = 0
@@ -72,6 +76,18 @@ class CdpCrawlStats:
         data = {k: v for k, v in self.__dict__.items()}
         data["duration_sec"] = round((self.finished_at or time.time()) - self.started_at, 2)
         return data
+
+
+def start_page_for(incremental: bool, cursor: Dict[str, Any]) -> int:
+    """本板块从第几页开始翻。
+
+    增量：永远从第 1 页开始 —— 新帖只会在列表最前面，
+    从 last_page+1 续抓等于永远看不到新帖（2026-12-06 实测整轮 0 条）。
+    全量续抓：从断点下一页继续。
+    """
+    if incremental:
+        return 1
+    return int((cursor or {}).get("last_page") or 0) + 1
 
 
 class CdpBrowserSession:
@@ -666,6 +682,9 @@ class T66yCdpCrawler:
         max_board_pages: int = 1,
         include_content: bool = True,
         resume: bool = False,
+        incremental: bool = False,
+        enrich_limit: int = 0,
+        incremental_stop_after: int = 20,
         page_interval: Optional[float] = None,
         max_page_repeat: int = 3,
         detail_timeout: float = 90.0,
@@ -680,8 +699,14 @@ class T66yCdpCrawler:
         self.max_board_pages = max(1, max_board_pages)
         #: 是否抓帖子正文（False = 只抓列表层，快很多）
         self.include_content = include_content
-        #: 是否从翻页断点续抓（全量抓取必备）
+        #: 全量抓取的中断续抓（从 last_page+1 开始）。**增量模式忽略它**
         self.resume = resume
+        #: 增量：从第 1 页扫，连续 N 条已完整入库即停（新帖永远在第 1 页）
+        self.incremental = incremental
+        #: 每轮先补采多少条「空正文/缺磁力」历史条目（0 = 不补）
+        self.enrich_limit = max(0, int(enrich_limit or 0))
+        #: 连续多少条「已完整」判定增量到头
+        self.incremental_stop_after = max(1, int(incremental_stop_after or 20))
         #: 列表页之间的间隔（秒）—— 防站点限流（403）
         self.page_interval = max(0.0, float(page_interval or 0))
         #: **自适应间隔**：连续成功就加快，撞上 403 就减速。
@@ -725,6 +750,20 @@ class T66yCdpCrawler:
         self._session = session
         try:
             await session.start()
+            # 每轮先补一批「已入库但正文为空 / 缺磁力标记」的历史条目。
+            # 为什么必须独立于翻页：空正文的帖子可能在很深的页码，
+            # 增量从头扫或全量受 max_board_pages 限制时都碰不到它们，
+            # 只靠翻页永远补不上（2026-12-06 反馈「正文/磁力为空没被重抓」）。
+            if self.enrich_limit:
+                try:
+                    done = await self.enrich_missing_content(
+                        session, store, max_items=self.enrich_limit
+                    )
+                    self.stats.items_enriched = int(done or 0)
+                    if done:
+                        utils.logger.info(f"[t66y-cdp] 补采空正文/缺磁力 {done} 条")
+                except RateLimitedError as e:
+                    utils.logger.warning(f"[t66y-cdp] 补采遇限流，本轮跳过补采：{e}")
             await self.crawl_boards(session, store)
         finally:
             self.stats.finished_at = time.time()
@@ -1025,15 +1064,21 @@ class T66yCdpCrawler:
         utils.logger.info(f"[t66y-cdp] 抓分类 fid={board.fid} {board.name}")
         crawled = 0
         # 已删除帖子的黑名单：这些帖子不再抓取（需求：删除后不再抓取该 id 的帖子）
+        # ⚠️ session 只能在它自己的 with 块里用。原来把 db 带到块外继续查游标，
+        # 连接已归还却被继续使用，SQLAlchemy 会在 GC 时刷
+        # 「non-checked-in connection ... will be terminated」并掐断连接。
         async with store.session() as db:
             deleted = await store.deleted_keys(db) if db is not None else set()
-        # 翻页断点
+
+        # 翻页断点（只有**全量续抓**才用；增量模式必须从第 1 页开始）
         cursor = {"last_page": 0, "list_complete": False}
-        if self.resume and db is not None:
-            cursor = await store.get_page_cursor(db, board.fid)
+        if self.resume and not self.incremental:
+            async with store.session() as db_cursor:
+                if db_cursor is not None:
+                    cursor = await store.get_page_cursor(db_cursor, board.fid)
             if cursor.get("list_complete"):
                 utils.logger.info(
-                    f"[t66y-cdp] fid={board.fid} 列表已翻完（断点标记），跳过"
+                    f"[t66y-cdp] fid={board.fid} 全量抓取已完成（断点标记），跳过"
                 )
                 return
             if cursor.get("last_page"):
@@ -1044,8 +1089,13 @@ class T66yCdpCrawler:
             utils.logger.info(
                 f"[t66y-cdp] 跳过已删除帖子 {len(deleted)} 个（黑名单）"
             )
-        start_page = int(cursor.get("last_page") or 0) + 1
+        # 增量模式：新帖永远出现在第 1 页，必须从头扫；last_page/list_complete
+        # 都不能当「以后不用抓」的永久标记（2026-12-06 实测整轮 20s 抓 0 条，
+        # 11 个板块全被判「已翻完」）。
+        start_page = start_page_for(self.incremental, cursor)
         last_done = start_page - 1
+        #: 连续「已完整入库」计数（增量到头判据）
+        known_streak = 0
         # 已见过的页内容指纹（用于检测分页失效/循环）
         seen_page_keys: set = set()
         repeat_hits = 0
@@ -1135,6 +1185,16 @@ class T66yCdpCrawler:
             else:
                 repeat_hits = 0
             seen_page_keys.add(page_keys)
+            # 增量：本页哪些条目已「完整入库」（有正文 + 详情已扫过）。
+            # 这类条目不必再开详情页，连续命中到阈值即判定增量到头。
+            known_complete: set = set()
+            if self.incremental:
+                async with store.session() as db_known:
+                    if db_known is not None:
+                        known_complete = await store.known_complete_keys(
+                            db_known, board.fid, [str(i.tid) for i in items]
+                        )
+
             # 本页数据落库：页级 session，用完即归还
             async with store.session() as db:
                 for item in items:
@@ -1156,6 +1216,26 @@ class T66yCdpCrawler:
                     if str(item.tid) in deleted:
                         self.stats.items_skipped_deleted += 1
                         continue
+
+                    # 增量水位线：已完整入库的帖子跳过详情页，
+                    # 连续 N 条说明后面的全是旧帖 → 本板块增量到头。
+                    if self.incremental and str(item.tid) in known_complete:
+                        self.stats.items_skipped_known += 1
+                        known_streak += 1
+                        if known_streak >= self.incremental_stop_after:
+                            utils.logger.info(
+                                f"[t66y-cdp] fid={board.fid} 连续 {known_streak} 条已是最新"
+                                f"（第 {page_no} 页），判定增量到头，停止翻页"
+                            )
+                            if db is not None:
+                                await store.set_page_cursor(
+                                    db, board.fid, last_page=last_done
+                                )
+                                await db.commit()
+                            return
+                        continue
+                    known_streak = 0
+
                     self.stats.items_found += 1
                     # 计数放在 try 之前：单条失败不能让它无限重来
                     crawled += 1

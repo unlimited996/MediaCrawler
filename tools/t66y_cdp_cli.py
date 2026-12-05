@@ -40,6 +40,11 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="每个分类最多翻几页列表")
     p.add_argument("--list-only", action="store_true",
                    help="只抓列表层，不进详情页（快很多）")
+    p.add_argument("--incremental", action="store_true",
+                   help="增量模式：从第 1 页扫，连续 N 条已完整入库即停"
+                        "（新帖永远在第 1 页）；与 --resume 互斥语义")
+    p.add_argument("--enrich-limit", type=int, default=20,
+                   help="每轮先补采多少条「空正文/缺磁力」历史条目（0=不补）")
     p.add_argument("--resume", action="store_true",
                    help="从翻页断点续抓（t66y_cdp_category.last_page）；"
                         "全量抓取必备：中断后从上次位置继续，不从头翻")
@@ -69,6 +74,8 @@ async def run(args: argparse.Namespace) -> int:
                          else t66y_config.T66Y_CDP_MAX_BOARD_PAGES),
         include_content=not args.list_only and t66y_config.T66Y_CDP_INCLUDE_CONTENT,
         resume=args.resume,
+        incremental=args.incremental,
+        enrich_limit=args.enrich_limit,
     )
     try:
         stats = await crawler.start()

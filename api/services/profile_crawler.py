@@ -297,11 +297,15 @@ def _build_t66y_command(task: Dict[str, Any]) -> List[str]:
         cmd.append("--list-only")
     if opts.get("export"):
         cmd.extend(["--export", str(opts["export"])])
-    # 增量/全量由任务顶层 mode 决定（页面上「增量」就是这里的配置项，不再是独立页面）：
-    #   incremental → --resume 从 t66y_cdp_category.last_page 断点续抓
-    #   full        → 从头翻，重复条目由唯一索引 upsert
+    # 增量/全量由任务顶层 mode 决定：
+    #   incremental → --incremental：从第 1 页扫，连续 N 条已完整入库即停
+    #                 （--resume 是「全量翻页续抓」语义，增量用它会让板块永久停更）
+    #   full        → 不加参数，从头翻，重复条目由唯一索引 upsert
     if str(task.get("mode") or "incremental").lower() == "incremental":
-        cmd.append("--resume")
+        cmd.append("--incremental")
+    enrich = opts.get("enrich_limit")
+    if enrich is not None:
+        cmd.extend(["--enrich-limit", str(int(enrich))])
     return cmd
 
 
