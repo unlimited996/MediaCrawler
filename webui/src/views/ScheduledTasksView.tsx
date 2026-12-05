@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   CalendarClock, Loader2, Play, Plus, RefreshCw, Square, Trash2, X,
@@ -249,8 +249,17 @@ export function ScheduledTasksView() {
   const setOpt = (key: string, value: unknown) =>
     setForm((f) => ({ ...f, options: { ...f.options, [key]: value } as ScheduledTaskPayload['options'] }))
 
+  // 草榴社区只有「板块」这一种抓法，选平台时自动切过去，避免生成错误命令
+  useEffect(() => {
+    if (form.platform === 't66y' && form.task_type !== 'board') {
+      setForm((f) => ({ ...f, task_type: 'board' }))
+    }
+  }, [form.platform])
+
   const targetPlaceholder = useMemo(
-    () => (form.task_type === 'profile' ? t('field.targetProfileHint') : t('field.targetNoteHint')),
+    () => (form.task_type === 'board'
+      ? t('field.targetBoardHint')
+      : form.task_type === 'profile' ? t('field.targetProfileHint') : t('field.targetNoteHint')),
     [form.task_type, t]
   )
 
@@ -377,6 +386,19 @@ export function ScheduledTasksView() {
                   </button>
                 )
               })}
+              {form.platform === 't66y' && (
+                <button onClick={() => setForm({ ...form, task_type: 'board' })}
+                  className={`rounded-md border px-2.5 py-1.5 text-left text-[11px] font-mono transition-all ${
+                    form.task_type === 'board'
+                      ? 'border-cyber-neon-purple/60 bg-cyber-neon-purple/10 text-cyber-text-primary'
+                      : 'border-cyber-border-subtle text-cyber-text-muted hover:border-cyber-border-DEFAULT'
+                  }`}>
+                  <span className="flex items-center gap-1">
+                    <ListTree className="w-3 h-3" />
+                    {t('field.typeBoard')}
+                  </span>
+                </button>
+              )}
             </div>
             {form.task_type === 'account' && (
               <p className="text-[10px] text-cyber-text-muted">{t('field.typeAccountHint')}</p>
@@ -474,7 +496,7 @@ export function ScheduledTasksView() {
             </div>
           )}
 
-          {form.task_type === 'profile' && (
+          {(form.task_type === 'profile' || form.task_type === 'board') && (
             <div className="space-y-1">
               <Label className="text-[11px] text-cyber-text-secondary font-mono">{t('field.mode')}</Label>
               <div className="grid grid-cols-2 gap-2">

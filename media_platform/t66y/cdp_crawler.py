@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -290,21 +291,24 @@ class CdpBrowserSession:
         from tools.browser_launcher import BrowserLauncher
 
         launcher = BrowserLauncher()
-        browser_path = launcher.detect_browser_paths()
+        browser_path, source = self._resolve_browser_path(launcher)
         if not browser_path:
-            raise RuntimeError("未检测到 Chrome/Edge 浏览器")
+            raise RuntimeError(self._no_browser_error())
         port = self._free_port()
         profile_dir = Path(t66y_config.T66Y_CDP_USER_DATA_DIR)
         if not profile_dir.is_absolute():
             profile_dir = Path(__file__).resolve().parent.parent.parent / profile_dir
         profile_dir.mkdir(parents=True, exist_ok=True)
+        # 容器里没有 DISPLAY，非 headless 必然启不来
+        headless = self._effective_headless()
         utils.logger.info(
-            f"[t66y-cdp] 自启浏览器：{browser_path[0]} 端口={port} profile={profile_dir}"
+            f"[t66y-cdp] 自启浏览器（{source}）：{browser_path} 端口={port} "
+            f"headless={headless} profile={profile_dir}"
         )
         launcher.browser_process = launcher.launch_browser(
-            browser_path=browser_path[0],
+            browser_path=browser_path,
             debug_port=port,
-            headless=self.headless,
+            headless=headless,
             user_data_dir=str(profile_dir),
         )
         if not launcher.wait_for_browser_ready(port, timeout=60):
@@ -323,6 +327,53 @@ class CdpBrowserSession:
         self.manager.browser = browser
         self.manager.browser_context = contexts[0] if contexts else await browser.new_context()
         self.context = self.manager.browser_context
+
+    def _effective_headless(self) -> bool:
+        """无图形环境（容器 / 无 DISPLAY）时强制 headless，否则浏览器起不来。"""
+        if self.headless:
+            return True
+        if os.name == "nt" or sys.platform == "darwin":
+            return False
+        return not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+    def _resolve_browser_path(self, launcher):
+        """按优先级找可执行浏览器：env 指定 → 系统 Chrome/Edge → Playwright 自带 Chromium。
+
+        镜像里没有 /usr/bin/google-chrome，但有 `playwright install chromium`
+        装好的内核；原来只扫系统路径，于是报「未检测到 Chrome/Edge 浏览器」。
+        返回 (路径, 来源说明)。
+        """
+        override = (os.getenv("T66Y_CDP_BROWSER_PATH")
+                    or os.getenv("CDP_BROWSER_PATH") or "").strip()
+        if override:
+            if Path(override).exists():
+                return override, "环境变量"
+            utils.logger.warning(
+                f"[t66y-cdp] T66Y_CDP_BROWSER_PATH={override} 不存在，继续自动探测")
+
+        system_paths = launcher.detect_browser_paths()
+        if system_paths:
+            return system_paths[0], "系统安装"
+
+        try:
+            exe = self._pw.chromium.executable_path  # type: ignore[union-attr]
+        except Exception as e:  # noqa: BLE001
+            utils.logger.warning(f"[t66y-cdp] 取 Playwright Chromium 路径失败：{e}")
+            exe = ""
+        if exe and Path(exe).exists():
+            return exe, "Playwright Chromium"
+        return None, "未找到"
+
+    def _no_browser_error(self) -> str:
+        return (
+            "无法拉起浏览器：未找到可用的 Chrome/Edge/Playwright Chromium。\n"
+            "  已尝试：环境变量 T66Y_CDP_BROWSER_PATH / CDP_BROWSER_PATH、"
+            "系统 Chrome/Edge、Playwright 自带 Chromium。\n"
+            "  修复方式：\n"
+            "    a) 指定可执行文件：T66Y_CDP_BROWSER_PATH=/path/to/chrome\n"
+            "    b) 安装内核：playwright install chromium（镜像已内置，缺失时执行一次）\n"
+            "    c) 连宿主机浏览器：T66Y_CDP_HOST=<宿主IP> T66Y_CDP_PORT=9222 并开启远程调试"
+        )
 
     def _free_port(self) -> int:
         """挑一个没人占的调试端口（从配置端口往后找）。"""

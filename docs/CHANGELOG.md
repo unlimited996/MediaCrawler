@@ -5,6 +5,36 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-05] 修复：容器内 CDP 自启失败（无系统 Chrome）+ 移除「增量」独立页面
+
+现象：定时任务 #30 手动触发后，`ws://127.0.0.1:9223` 报 ECONNREFUSED，
+自动自启又报「未检测到 Chrome/Edge 浏览器」，整轮抓取中止。
+
+根因：`_self_launch()` 只用 `BrowserLauncher.detect_browser_paths()` 扫系统
+Chrome/Edge。容器镜像里没有 `/usr/bin/google-chrome`，浏览器内核是
+`playwright install chromium` 装的（`/root/.cache/ms-playwright/...`），于是必然失败；
+另外 `T66Y_CDP_HEADLESS` 默认 false，容器无 DISPLAY 时也起不来。
+
+改动：
+- `_resolve_browser_path()`：三级回退 —— 环境变量 `T66Y_CDP_BROWSER_PATH` /
+  `CDP_BROWSER_PATH` → 系统 Chrome/Edge → **Playwright 自带 Chromium**；
+  全部找不到时给出可执行的修复清单（含 `playwright install chromium` 与 CDP_HOST 方案）。
+- `_effective_headless()`：Linux 且无 `DISPLAY`/`WAYLAND_DISPLAY` 时强制 headless，
+  避免容器里启动即失败；显式 `T66Y_CDP_HEADLESS=true` 仍然优先。
+- 自启日志补 `来源/headless`，排查时能直接看出用的是哪个内核。
+- 移除「草榴社区 · 增量爬虫」独立页面（`T66yView` + 侧边栏入口 + 路由白名单）；
+  增量改为任务配置项：`scheduled_task.mode=incremental` → 追加 `--resume`
+  （从 `t66y_cdp_category.last_page` 断点续抓），`full` 则不加。
+- 定时任务表单：platform=t66y 时出现「按板块抓取」维度并自动切换，
+  目标提示改为「板块 fid 列表」，模式（增量/全量）与其他维度同处配置流程。
+
+验证：
+- 新增 `tests/test_t66y_cdp_browser_fallback.py` 7 例（env 优先 / 系统优先 /
+  Playwright 回退 / 错误清单 / headless 自适应）；
+- 容器内实测（crawler 镜像）：`SMOKE_OK` —— 拉起自带 Chromium、`/json/version`
+  取 WS、`connect_over_cdp` 成功；
+- 相关用例 60 例全绿，`tsc -b --noEmit` 与 `npm run build` 通过。
+
 ## [2026-12-05] 修复：t66y 任务被塞进 main.py、日志不入控制台、按钮卡「抓取中」
 
 现象：定时任务子进程退出码 1，报错

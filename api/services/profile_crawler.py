@@ -297,6 +297,11 @@ def _build_t66y_command(task: Dict[str, Any]) -> List[str]:
         cmd.append("--list-only")
     if opts.get("export"):
         cmd.extend(["--export", str(opts["export"])])
+    # 增量/全量由任务顶层 mode 决定（页面上「增量」就是这里的配置项，不再是独立页面）：
+    #   incremental → --resume 从 t66y_cdp_category.last_page 断点续抓
+    #   full        → 从头翻，重复条目由唯一索引 upsert
+    if str(task.get("mode") or "incremental").lower() == "incremental":
+        cmd.append("--resume")
     return cmd
 
 

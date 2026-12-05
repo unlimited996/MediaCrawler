@@ -98,3 +98,19 @@ def test_board_type_triggers_t66y_even_without_platform() -> None:
     """task_type=board 时即便 platform 不是 t66y，也走 t66y 分支。"""
     cmd = build_crawler_command(_task(platform="t66y", task_type="board", target="21"))
     assert "tools.t66y_cdp_cli" in cmd
+
+
+def test_t66y_incremental_mode_adds_resume() -> None:
+    """任务 mode=incremental → --resume（从 last_page 断点续抓）。"""
+    cmd = build_crawler_command(_task(
+        platform="t66y", task_type="board", target="2", mode="incremental",
+    ))
+    assert "--resume" in cmd
+
+
+def test_t66y_full_mode_omits_resume() -> None:
+    """mode=full → 不加 --resume，从头翻。"""
+    cmd = build_crawler_command(_task(
+        platform="t66y", task_type="board", target="2", mode="full",
+    ))
+    assert "--resume" not in cmd
