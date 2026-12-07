@@ -396,21 +396,20 @@ class HttpFetcher:
                 self.on_rate_limited()
                 return "", "403 拦截页（站点限流）"
             if is_age_gate(html):
-                # 年龄门禁：静态 cookie（ismob=0）在站点调整策略后会失效，
-                # 命中门禁时**清掉 cookie jar 让它重新协商**再试一次 ——
-                # 直接判失败会把这些条目全部推给「重试」逻辑反复打扰站点。
+                # nginx 门禁页（Welcome to nginx + main.js）。
+                # ⚠️ 它本质是**站点的限流拦截**，不是 cookie 失效：
+                #   限流期间站点会返回 403 Forbidden 页 **或** 这个 nginx 欢迎页，
+                #   两者都是「先别来了」。
+                #   之前的错：把门禁页当普通失败处理 → **不降并发、不中止批次、
+                #   不退避** → 每轮 100 条全撞、持续消耗配额 → 限流永远不恢复
+                #   （实测新任务第 8 批：命中年龄门禁×696、已修复 0）。
+                #   修正：与 403 **同等处置** —— 降并发 + 中止本批 + 退避。
+                #   （之前加的「清 cookie jar 再重试」对 nginx 拦截页完全无效：
+                #   httpx 的 client 级 cookies 不在 jar 里，clear 清不掉，
+                #   且白费一个请求 —— 已删除。）
                 self.stats["age_gate"] += 1
-                try:
-                    self.client.cookies.clear()
-                    r2 = await self.client.get(url)
-                    html2 = r2.text
-                    if r2.status_code == 200 and not is_age_gate(html2) \
-                            and not is_forbidden(html2):
-                        self.on_success()
-                        return html2, ""
-                except Exception:  # noqa: BLE001
-                    pass
-                return "", "命中年龄门禁（刷新 cookie 重试后仍被拦）"
+                self.on_rate_limited()
+                return "", "站点拦截（nginx 门禁页·限流）"
             self.on_success()
             return html, ""
 
@@ -443,7 +442,11 @@ class Repairer:
             return
         html, err = await self.http.fetch(url)
         if not html and err:
-            if "403" in err:
+            # 拦截类（403 / nginx 门禁页 / 429）一律按限流处置：
+            # 标记 rate_limited → 本批立刻中止 + 退避 + 降并发。
+            # ⚠️ 不能只认 "403" 字样 —— nginx 门禁页的文案里没有 "403"，
+            #    漏判就会导致「不中止批次、100 条全撞」，限流永远不恢复。
+            if "限流" in err or "拦截" in err:
                 self.rate_limited = True
                 self._fail(err)
                 return
