@@ -154,6 +154,99 @@ def save_item(rec: Dict[str, Any], detail_text: str, content_html: str,
     raise last_exc if last_exc else RuntimeError("写库失败")
 
 
+def mark_no_content(rec: Dict[str, Any]) -> None:
+    """给「页面拿到但解析不出正文」的条目打 no_content 标记。
+
+    只写 raw_json，**不写 content_text**（正文仍为 NULL）：
+      * `raw_json.detail_scanned` 有值 → 待补采判据不再命中它 → 不再反复重抓；
+      * 正文仍为 NULL → 一旦解析器改进，用 --rescan-no-content 放回队列即可重扫，
+        不会永久漏数据。
+    """
+    raw_json = {"detail_scanned": True, "no_content": True,
+                "no_content_at": _now_iso()}
+    conn = sqlite3.connect(DB_PATH, timeout=60)
+    try:
+        conn.execute("PRAGMA busy_timeout=60000")
+        conn.execute("UPDATE t66y_cdp_item SET raw_json=?, updated_at=? WHERE id=?",
+                     (json.dumps(raw_json, ensure_ascii=False), _now_iso(), rec["id"]))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def rescan_no_content() -> int:
+    """把打了 no_content 标记的条目放回待补采队列（解析器改进后重扫用）。
+
+    做法：删掉 raw_json 里的 detail_scanned（判据靠它）→ 重新被选中。
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=60)
+    try:
+        conn.execute("PRAGMA busy_timeout=60000")
+        rows = conn.execute(
+            "SELECT id, raw_json FROM t66y_cdp_item "
+            "WHERE raw_json IS NOT NULL "
+            "AND json_extract(raw_json,'$.no_content') IS NOT NULL"
+        ).fetchall()
+        n = 0
+        for rid, rj in rows:
+            try:
+                d = json.loads(rj)
+            except Exception:  # noqa: BLE001
+                continue
+            if not isinstance(d, dict):
+                continue
+            d.pop("detail_scanned", None)
+            d.pop("no_content", None)
+            d.pop("no_content_at", None)
+            conn.execute("UPDATE t66y_cdp_item SET raw_json=? WHERE id=?",
+                         (json.dumps(d, ensure_ascii=False), rid))
+            n += 1
+        conn.commit()
+        return n
+    finally:
+        conn.close()
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断进程是否还活着（**纯读操作**，绝不发信号）。
+
+    ⚠️ Windows 上 **绝不能**用 ``os.kill(pid, 0)`` 探测存活 ——
+    Python 的 os.kill 在 Windows 上会走 TerminateProcess，signal=0 也会
+    **真的把目标进程杀掉**。这里用 ctypes 调 OpenProcess/GetExitCodeProcess
+    只读查询，Linux 用 os.kill(pid,0)（那边是标准的 signal 0 探测）。
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong()
+                if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(h)
+        except Exception:  # noqa: BLE001
+            return True  # 探测不了就保守认为活着（宁可误拒也不要并发写）
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _now_iso() -> str:
     from datetime import datetime
 
@@ -303,8 +396,21 @@ class HttpFetcher:
                 self.on_rate_limited()
                 return "", "403 拦截页（站点限流）"
             if is_age_gate(html):
+                # 年龄门禁：静态 cookie（ismob=0）在站点调整策略后会失效，
+                # 命中门禁时**清掉 cookie jar 让它重新协商**再试一次 ——
+                # 直接判失败会把这些条目全部推给「重试」逻辑反复打扰站点。
                 self.stats["age_gate"] += 1
-                return "", "命中年龄门禁"
+                try:
+                    self.client.cookies.clear()
+                    r2 = await self.client.get(url)
+                    html2 = r2.text
+                    if r2.status_code == 200 and not is_age_gate(html2) \
+                            and not is_forbidden(html2):
+                        self.on_success()
+                        return html2, ""
+                except Exception:  # noqa: BLE001
+                    pass
+                return "", "命中年龄门禁（刷新 cookie 重试后仍被拦）"
             self.on_success()
             return html, ""
 
@@ -383,8 +489,16 @@ class Repairer:
         content_text = topic.content_text if topic else ""
         content_html = topic.content_html if topic else ""
         if not content_text and not content_html:
+            # 页面**拿到了**（200、非门禁、非403）但解析不出正文 —— 两种可能：
+            #   a) 帖子本身没有正文（已删/空帖）→ 永远抓不到；
+            #   b) 解析器对这一类页面失效 → 需要在解析器改进后**重扫**。
+            # 不能既不落库又无限重抓（实测累计 94 条反复重试，纯浪费额度）。
+            # 处置：落库打上 no_content 标记（**不写空正文**，正文仍为 NULL），
+            #       它就不会再被选中重抓；等解析器改进后用 --rescan-no-content
+            #       把这些条目放回队列重扫，避免永久漏数据。
             self.http.stats["empty"] += 1
-            self._fail("详情页解析不到正文")
+            mark_no_content(rec)
+            self._fail("详情页解析不到正文", rec)
             return
         image_urls = list(topic.image_urls) if topic else []
         magnet_links = list(detail.magnet_links or [])
@@ -410,6 +524,23 @@ class Repairer:
     async def run(self) -> int:
         # 单实例锁：同机只允许一个回填进程（并发写 WAL 库会崩，见 LOCK_PATH 注释）
         os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+        # 清理**陈旧锁**：进程被强杀（TaskStop/kill -9）时 finally 不会执行，
+        # 锁文件会残留 → 后续启动全被误拒（实测过一次）。
+        if os.path.exists(LOCK_PATH):
+            stale = True
+            try:
+                with open(LOCK_PATH, encoding="utf-8") as f:
+                    old_pid = int((f.read() or "0").strip() or 0)
+                stale = not _pid_alive(old_pid)
+                if stale:
+                    print(f"[全量回填] 发现陈旧锁（pid={old_pid} 已不存在），清理后继续")
+            except Exception:  # noqa: BLE001
+                stale = True
+            if stale:
+                try:
+                    os.unlink(LOCK_PATH)
+                except OSError:
+                    pass
         try:
             fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -570,6 +701,10 @@ def show_status() -> None:
         "AND json_extract(raw_json,'$.detail_scanned') IS NOT NULL "
         "AND (content_text IS NULL OR content_text='')"
     ).fetchone()[0]
+    no_content = conn.execute(
+        "SELECT COUNT(*) FROM t66y_cdp_item WHERE raw_json IS NOT NULL "
+        "AND json_extract(raw_json,'$.no_content') IS NOT NULL"
+    ).fetchone()[0]
     conn.close()
     print("--- 草榴详情回填进度 ---")
     print(f"  总条目                 {total:,}")
@@ -578,6 +713,7 @@ def show_status() -> None:
     print(f"  已确认无磁力           {scanned_no_mag:,}")
     print(f"  正文仍为空             {empty:,}")
     print(f"  └ 其中硬失败(抓到页但无正文) {hard_fail:,}")
+    print(f"  └ 已标记 no_content(待重扫) {no_content:,}")
     print(f"  仍需回填               {total - scanned:,}")
     pct = (scanned / total * 100) if total else 0
     print(f"  完成度                 {pct:.2f}%")
@@ -586,6 +722,8 @@ def show_status() -> None:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description="草榴详情层全量回填")
     p.add_argument("--status", action="store_true", help="只看进度")
+    p.add_argument("--rescan-no-content", action="store_true",
+                   help="把打了 no_content 标记的条目放回队列重扫（解析器改进后用）")
     p.add_argument("--concurrency", type=int, default=12, help="HTTP 并发（初始值）")
     p.add_argument("--max-concurrency", type=int, default=24, help="HTTP 并发上限")
     p.add_argument("--min-interval", type=float, default=0.0,
@@ -603,6 +741,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = p.parse_args(argv)
     if args.status:
         show_status()
+        return 0
+    if args.rescan_no_content:
+        n = rescan_no_content()
+        print(f"已把 {n:,} 条 no_content 条目放回待补采队列，将重新解析")
         return 0
     args.boards = [int(x) for x in args.boards.replace("，", ",").split(",") if x.strip()]
     return asyncio.run(Repairer(args).run())
