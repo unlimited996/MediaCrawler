@@ -49,6 +49,22 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _make_progress_cb(log, log_every: int):
+    """进度回调：条数或时间任一达阈值就打印（保证再慢也定期有输出）。"""
+    state = {"n": -1, "at": 0.0}
+
+    def _cb(n: int, rec: dict) -> None:
+        now = time.monotonic()
+        if state["n"] < 0 or (n - state["n"] >= log_every) \
+                or (now - state["at"] >= 15):
+            state["n"] = n
+            state["at"] = now
+            title = (rec.get("title") or "")[:38] if rec else ""
+            log(f"  已补采 {n:,} 条 | 最新: {title}")
+
+    return _cb
+
+
 class Logger:
     def __init__(self, path: str) -> None:
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -148,10 +164,11 @@ async def run(args: argparse.Namespace) -> int:
                         newest_first=not args.oldest_first,
                         category_fids=cat_fids,
                         concurrency=args.concurrency,
-                        progress_cb=lambda n, rec: (
-                            log(f"  已补采 {n:,} 条 | 最新: {(rec.get('title') or '')[:38]}")
-                            if n % args.log_every == 0 else None
-                        ),
+                        # ⚠️ 原来用 `n % log_every == 0` 判定打印：
+                        #   n 是**累计成功数**，失败多时它长期停在 1~19 → 永远打不出；
+                        #   而且并发分支以前整批才回调一次 → 要 5 分钟才有输出。
+                        # 改成「条数 或 时间」双阈值：**再慢也最多 15 秒一条进度**。
+                        progress_cb=_make_progress_cb(log, args.log_every),
                     )
                 except RateLimitedError as e:
                     log(f"站点限流（403）：{e}")

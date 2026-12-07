@@ -932,20 +932,30 @@ class T66yCdpCrawler:
                 shards: List[List[Dict[str, Any]]] = [[] for _ in range(workers)]
                 for i, rec in enumerate(pending):
                     shards[i % workers].append(rec)
+                # ⚠️ 并发分支的进度回调以前**只在整批结束时调一次**（batch=100
+                # 且每条约 6s → 要 5 分钟才有一条输出），而且传的是批末那条，
+                # 看着像「有产出却没进度日志」。改成：每个分片**每成功一条**就回调，
+                # 共享一个计数器 → 实时进度。
+                counter = {"n": 0}
+
+                async def _run_shard(shard):
+                    return await self._shard_worker(
+                        session, store, shard, self.page_interval,
+                        progress_cb=progress_cb, counter=counter,
+                    )
+
                 results = await asyncio.gather(*[
-                    self._shard_worker(session, store, shard, self.page_interval)
-                    for shard in shards if shard
+                    _run_shard(shard) for shard in shards if shard
                 ])
                 for shard_done, shard_exc in results:
                     done += shard_done
                     if isinstance(shard_exc, RateLimitedError):
                         raise shard_exc
-                if progress_cb:
-                    progress_cb(done, pending[-1])
         return done
 
     async def _shard_worker(
-        self, session: CdpBrowserSession, store, shard, page_interval: float
+        self, session: CdpBrowserSession, store, shard, page_interval: float,
+        progress_cb=None, counter: Optional[Dict[str, int]] = None,
     ) -> Tuple[int, Optional[Exception]]:
         """并发补采的一个分片（串行处理自己那批）。"""
         done = 0
@@ -975,6 +985,13 @@ class T66yCdpCrawler:
                 )
                 done += 1
                 await self._on_success()
+                # 实时进度回调（并发分支共用计数器）
+                if progress_cb is not None:
+                    counter["n"] += 1
+                    try:
+                        progress_cb(counter["n"], rec)
+                    except Exception:  # noqa: BLE001
+                        pass
             except RateLimitedError as e:
                 await self._on_rate_limited()
                 return done, e
