@@ -86,6 +86,26 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
     [d?.raw_json],
   )
   const [copied, setCopied] = useState('')
+  const [dlMsg, setDlMsg] = useState<Record<string, string>>({})
+  /**
+   * 把磁链交给**系统 BT 下载器**。
+   * 不用 `<a href="magnet:...">`：那会让**浏览器**接管 magnet 协议，
+   * 实测会弹出夸克浏览器，而不是我们要的 BT 下载器。
+   */
+  const openInDownloader = async (m: string) => {
+    try {
+      const resp = await t66yCdpApi.openMagnet(m)
+      const r = resp.data
+      setDlMsg((prev) => ({ ...prev, [m]: r?.detail || `已交给 ${r?.downloader || '下载器'}` }))
+    } catch (e: any) {
+      setDlMsg((prev) => ({ ...prev, [m]: e?.response?.data?.detail || '调用下载器失败' }))
+    }
+    setTimeout(() => setDlMsg((prev) => {
+      const n = { ...prev }
+      delete prev[m]
+      return n
+    }), 6000)
+  }
   const copyMagnet = (m: string) => {
     const done = () => {
       setCopied(m)
@@ -203,11 +223,19 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
                   {magnetLinks.map((m, i) => (
                     <div key={i}
                       className="flex items-start gap-1 rounded border border-cyber-border-subtle bg-cyber-bg-base/70 px-1.5 py-1">
-                      <a href={m}
-                         className="min-w-0 flex-1 break-all font-mono text-[10px] leading-relaxed text-cyber-neon-cyan hover:underline"
+                      <span
+                         className="min-w-0 flex-1 break-all font-mono text-[10px] leading-relaxed text-cyber-neon-cyan"
                          title={m}>
                         {m}
-                      </a>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openInDownloader(m)}
+                        title="用系统 BT 下载器打开（不经过浏览器）"
+                        className="shrink-0 rounded border border-cyber-border-subtle px-1 text-[10px] font-mono text-cyber-text-secondary hover:border-cyber-neon-cyan hover:text-cyber-neon-cyan"
+                      >
+                        下载
+                      </button>
                       <button
                         type="button"
                         onClick={() => copyMagnet(m)}
@@ -223,6 +251,15 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
                     </div>
                   ))}
                 </div>
+                {Object.keys(dlMsg).length > 0 && (
+                  <div className="mt-1 space-y-0.5">
+                    {Object.entries(dlMsg).map(([k, v]) => (
+                      <div key={k} className="break-all font-mono text-[10px] text-cyber-neon-green">
+                        {v}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </section>
             )}
 

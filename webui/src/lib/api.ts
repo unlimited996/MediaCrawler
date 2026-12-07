@@ -891,6 +891,16 @@ export const t66yCdpApi = {
   }>('/t66y/cdp/items', { params }),
   /** 条目详情（完整正文） */
   item: (id: number) => api.get<T66yCdpItem>(`/t66y/cdp/items/${id}`),
+  /**
+   * 把磁链交给**系统 BT 下载器**处理。
+   * 不用 `<a href="magnet:...">`：那会让**浏览器**接管 magnet 协议，
+   * 实测会弹出夸克浏览器，而不是 BT 下载器。
+   */
+  openMagnet: (magnet: string) => api.post<{ ok: boolean; downloader: string; detail: string }>(
+    '/t66y/cdp/magnet', { magnet }),
+  /** 当前探测到的 BT 下载器 */
+  downloaders: () => api.get<{ downloaders: { name: string; exe: string; available: boolean }[] }>(
+    '/t66y/cdp/downloaders'),
   /** 触发一次抓取（委托定时任务，节奏/范围由任务配置决定） */
   startCrawl: () => api.post<{
     status: string

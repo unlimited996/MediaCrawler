@@ -10,6 +10,8 @@
   POST /t66y/cdp/crawl          触发一次 CDP 抓取（子进程执行，不阻塞接口）
   GET  /t66y/cdp/crawl/status   抓取进程状态
   GET  /t66y/cdp/crawl/log      抓取进程实时输出
+  POST /t66y/cdp/magnet         把磁链交给系统 BT 下载器（不经过浏览器）
+  GET  /t66y/cdp/downloaders    探测到的 BT 下载器
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 router = APIRouter(prefix="/t66y/cdp", tags=["t66y-cdp"])
@@ -343,3 +346,51 @@ async def crawl_log(limit: int = Query(200, ge=1, le=2000)):
         if matched:
             return {"lines": matched[-limit:]}
     return {"lines": lines[-limit:]}
+
+
+# ---------------------------------------------------------------------------
+# 磁链 → 系统 BT 下载器
+# ---------------------------------------------------------------------------
+
+class MagnetRequest(BaseModel):
+    """把磁链交给 BT 下载器的请求。"""
+
+    magnet: str = Field(..., description="magnet:?xt=urn:btih:... 链接")
+    #: 可选：强制指定用哪个下载器（留空则自动探测）
+    downloader: Optional[str] = Field(default=None, description="下载器名称（可选）")
+
+
+@router.post("/magnet")
+async def open_magnet(req: MagnetRequest) -> Dict[str, Any]:
+    """把磁链交给**系统 BT 下载器**处理。
+
+    为什么不让浏览器处理：前端若用 `<a href="magnet:...">`，协议会由**浏览器**
+    接管 —— 实测会弹出夸克浏览器，而不是我们要的 BT 下载器。
+    这里在后端显式调用下载器命令行，全程不经过浏览器的协议处理。
+    """
+    from tools import bt_downloader
+
+    if not bt_downloader.is_magnet(req.magnet):
+        raise HTTPException(status_code=400, detail="不是合法的 magnet 链接")
+    if req.downloader:
+        # 显式指定：只允许用探测到的下载器名称/路径，防止任意程序执行
+        import os
+
+        os.environ["T66Y_BT_DOWNLOADER"] = req.downloader
+        try:
+            result = bt_downloader.open_magnet(req.magnet)
+        finally:
+            os.environ.pop("T66Y_BT_DOWNLOADER", None)
+    else:
+        result = bt_downloader.open_magnet(req.magnet)
+    if not result.get("ok"):
+        raise HTTPException(status_code=503, detail=str(result.get("detail") or "调用失败"))
+    return result
+
+
+@router.get("/downloaders")
+async def list_downloaders() -> Dict[str, Any]:
+    """列出探测到的 BT 下载器（前端可提示用户当前会用哪个）。"""
+    from tools import bt_downloader
+
+    return {"downloaders": bt_downloader.list_downloaders()}

@@ -162,6 +162,82 @@ def parse_bool(value: Any) -> Optional[bool]:
         return bool(value)
 
 
+def _strip_nul(value: Any) -> Any:
+    """去掉文本里的 NUL(0x00) 字节。
+
+    PostgreSQL 的 text 类型**不允许** NUL：脏数据一旦带上它，
+    `cur.execute()` 整批抛 DataError → 该批全部同步失败
+    （实测 t66y_cdp_item 同步到 18,000 条就中断）。
+    这里在转换阶段就清洗，保证脏数据不再阻塞同步。
+    """
+    if isinstance(value, str) and "\x00" in value:
+        return value.replace("\x00", "")
+    return value
+
+
+def find_bad_rows(src: sqlite3.Connection, table: str,
+                  spec: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """找出 PostgreSQL **不接受**的源行（异常数据）。
+
+    判据（与 PG 的限制一致）：
+      * text 字段含 NUL(0x00) —— PG 的 text 不允许，会抛
+        `DataError: PostgreSQL text fields cannot contain NUL (0x00) bytes`；
+      * JSON 列解析失败；
+      * 日期列解析失败；
+      * 数值溢出 bigint。
+    这些行**每次同步都会失败**，而且因为同步是「整批单语句」，
+    一条坏数据会让**整批 2000 条**一起挂掉（实测同步卡在 18,000 条）。
+    """
+    bad: List[Dict[str, Any]] = []
+    cols = ", ".join(spec["columns"])
+    # 用**业务唯一键**定位（与 ON CONFLICT 用的键一致）——源表没有 id 列，
+    # 而且按唯一键删比按物理 rowid 删更精准（不会误伤同表其它行）。
+    key_cols: List[str] = list(spec["conflict"])
+    for r in src.execute(f"SELECT {cols} FROM \"{table}\"").fetchall():
+        pk = r[spec["columns"][0]]
+        key_vals = [r[c] for c in key_cols]
+        reasons: List[str] = []
+        for col in spec["columns"]:
+            v = r[col]
+            if isinstance(v, str) and "\x00" in v:
+                reasons.append(f"{col} 含 NUL({v.count(chr(0))} 个)")
+            if col in spec["json_cols"]:
+                try:
+                    parse_json(v)
+                except Exception as e:  # noqa: BLE001
+                    reasons.append(f"{col} JSON 解析失败({type(e).__name__})")
+            if col in spec["dt_cols"]:
+                try:
+                    parse_dt(v)
+                except Exception as e:  # noqa: BLE001
+                    reasons.append(f"{col} 日期解析失败({type(e).__name__})")
+            if isinstance(v, int) and not isinstance(v, bool) and abs(v) > 2 ** 63 - 1:
+                reasons.append(f"{col} bigint 溢出")
+        if reasons:
+            bad.append({"table": table, "pk": pk, "reasons": reasons,
+                        "key_cols": key_cols, "key_vals": key_vals})
+    return bad
+
+
+def delete_bad_rows(src: sqlite3.Connection, bad: List[Dict[str, Any]]) -> int:
+    """按清单删除异常行（**只删这些行**，不动其它数据）。
+
+    定位用**业务唯一键**（与 ON CONFLICT 用的键一致）：
+      t66y_cdp_item       → (category_fid, item_key)
+      t66y_cdp_category   → (fid)
+      t66y_cdp_item_deleted → (item_key)
+    """
+    n = 0
+    for b in bad:
+        where = " AND ".join(f'"{c}" = ?' for c in b["key_cols"])
+        cur = src.execute(
+            f'DELETE FROM "{b["table"]}" WHERE {where}', list(b["key_vals"])
+        )
+        n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    src.commit()
+    return n
+
+
 def convert_row(row: sqlite3.Row, spec: Dict[str, Any]) -> List[Any]:
     out: List[Any] = []
     for col in spec["columns"]:
@@ -173,7 +249,7 @@ def convert_row(row: sqlite3.Row, spec: Dict[str, Any]) -> List[Any]:
         elif col in spec["bool_cols"]:
             out.append(parse_bool(v))
         else:
-            out.append(v)
+            out.append(_strip_nul(v))
     # psycopg 不会自动把 dict/list 适配成 jsonb —— 必须显式包 Jsonb，
     # 否则报 `cannot adapt type 'dict' using placeholder '%s'`。
     from psycopg.types.json import Jsonb
@@ -220,6 +296,7 @@ def sync_table(
     truncate: bool,
     logger,
     limit: int = 0,
+    failed: Optional[List[Dict[str, Any]]] = None,
 ) -> int:
     from psycopg import sql
 
@@ -279,10 +356,42 @@ def sync_table(
         for r in batch_rows:
             params.extend(r)
         with pg_conn.cursor() as cur:
-            cur.execute(stmt, params)
-        pg_conn.commit()
-        total += len(batch_rows)
-        logger(f"  {table}: 已同步 {total:,} 条")
+            try:
+                cur.execute(stmt, params)
+                pg_conn.commit()
+                total += len(batch_rows)
+                logger(f"  {table}: 已同步 {total:,} 条")
+            except Exception as e:  # noqa: BLE001
+                # 整批失败 → **逐条回退**，精确定位是哪几行有问题。
+                # 否则整批 2000 条一起挂，既不知道是哪几条，也会反复卡在同一处。
+                pg_conn.rollback()
+                logger(f"  {table}: 整批失败（{type(e).__name__}: {str(e)[:90]}），"
+                       f"改为逐条重试定位问题行")
+                one = sql.SQL(
+                    "INSERT INTO {} ({}) VALUES {} ON CONFLICT ({}) {}"
+                ).format(
+                    sql.Identifier(table),
+                    sql.SQL(", ").join(sql.Identifier(c) for c in cols),
+                    sql.SQL("(")
+                    + sql.SQL(", ").join([sql.Placeholder()] * len(cols))
+                    + sql.SQL(")"),
+                    conflict_sql,
+                    action,
+                )
+                for r in batch_rows:
+                    try:
+                        cur.execute(one, r)
+                        pg_conn.commit()
+                        total += 1
+                    except Exception as e2:  # noqa: BLE001
+                        pg_conn.rollback()
+                        pk = r[0] if r else None
+                        failed.append({
+                            "table": table, "pk": pk,
+                            "error": f"{type(e2).__name__}: {str(e2)[:160]}",
+                        })
+                        logger(f"  {table}: ⚠️ 跳过失败行 pk={pk} —— "
+                               f"{type(e2).__name__}: {str(e2)[:120]}")
 
     if not dry_run and total:
         logger(f"  {table}: 完成 {total:,} 条（耗时 {time.time()-started:.1f}s）")
@@ -297,6 +406,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--dry-run", action="store_true", help="只统计不写库")
     p.add_argument("--truncate", action="store_true", help="先清空目标表")
     p.add_argument("--limit", type=int, default=0, help="每表最多同步多少条（0=不限）")
+    p.add_argument("--check-bad", action="store_true",
+                   help="只检查并列出 PG 不接受的异常行（不写库）")
+    p.add_argument("--delete-bad", action="store_true",
+                   help="删除 PG 不接受的异常行（只删这些行）后退出")
     args = p.parse_args(argv)
 
     import psycopg
@@ -321,6 +434,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     def logger(msg: str) -> None:
         print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
+    if args.check_bad or args.delete_bad:
+        all_bad: List[Dict[str, Any]] = []
+        for t in (wanted or list(TABLES.keys())):
+            all_bad.extend(find_bad_rows(src, t, TABLES[t]))
+        if not all_bad:
+            logger(f"✅ 未发现异常行（PG 全部接受）")
+            return 0
+        logger(f"发现 {len(all_bad)} 条异常行（每次同步都会失败）：")
+        for b in all_bad:
+            logger(f"    {b['table']} pk={b['pk']} —— {'；'.join(b['reasons'])}")
+        if args.delete_bad:
+            n = delete_bad_rows(src, all_bad)
+            logger(f"已删除 {n} 条异常行（仅上述清单内的行）")
+        else:
+            logger("用 --delete-bad 可删除这些行")
+        return 0
+
+    #: 收集所有失败行（表 + 主键 + 原因）→ 结束时汇总，
+    #: 便于**精确定位**要清理的异常数据，而不是靠猜。
+    all_failed: List[Dict[str, Any]] = []
     with psycopg.connect(**dsn) as pg:
         for t in wanted:
             spec = TABLES[t]
@@ -330,7 +463,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pg_count = cur.fetchone()[0]
             logger(f"  {t}: 源 {src_count:,} 行 / 目标现有 {pg_count:,} 行")
             sync_table(pg, src, t, spec, args.batch, args.dry_run, args.truncate,
-                       logger, args.limit)
+                       logger, args.limit, failed=all_failed)
             with pg.cursor() as cur:
                 cur.execute(f"SELECT COUNT(*) FROM {t}")
                 after = cur.fetchone()[0]
@@ -338,6 +471,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     src.close()
     print("同步完成。" if not args.dry_run else "dry-run 完成（未写库）。")
+    if all_failed:
+        logger("")
+        logger(f"⚠️ 本次同步共 {len(all_failed)} 条记录失败（明细如下）：")
+        for f in all_failed:
+            logger(f"    {f['table']} pk={f['pk']}  {f['error']}")
+        logger("  用 --delete-failed 可删除这些异常记录后重试同步")
     return 0
 
 

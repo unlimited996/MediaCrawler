@@ -17,20 +17,25 @@ LOG="logs/t66y_sync_loop.log"
 mkdir -p logs
 echo "[$(date '+%F %T')] 同步循环启动，每 ${INTERVAL}s 一次" >> "$LOG"
 
+# 先立即跑一轮，再进入间隔 —— 「恢复并启动」应该马上生效，
+# 而不是干等一个 INTERVAL 才跑第一次。
 while true; do
-    sleep "$INTERVAL"
-    # 抓取进程在跑时**跳过本轮**同步：两者同时操作同一份 WAL 模式的 SQLite
-    # 会互相踩（实测两个进程相隔 19s 相继抛
-    # "attempt to write a readonly database" 崩溃）。
-    LOCK="logs/.t66y_repair.lock"
-    if [ -f "$LOCK" ]; then
-        echo "[$(date '+%F %T')] 检测到回填进程在跑（$LOCK 存在），跳过本轮同步" >> "$LOG"
+    # ⚠️ 这里**不**因回填任务在跑就跳过：
+    #   同步对源 SQLite 只**读**（写的是 PG），回填任务写的是源库 ——
+    #   读写并发在 WAL 模式下是安全的（之前那次崩溃是两个进程**都写**源库）。
+    #   真正要防的是「两个同步循环同时跑」，用**同步自己的锁**。
+    SYNC_LOCK="logs/.t66y_sync.lock"
+    if [ -f "$SYNC_LOCK" ]; then
+        echo "[$(date '+%F %T')] 已有同步进程在跑（$SYNC_LOCK 存在），跳过本轮" >> "$LOG"
         continue
     fi
     echo "[$(date '+%F %T')] 开始同步" >> "$LOG"
+    : > "$SYNC_LOCK"
     timeout 900 .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
     rc=$?
+    rm -f "$SYNC_LOCK"
     scanned=$(.venv/Scripts/python.exe -m tools.t66y_full_repair --status 2>/dev/null \
         | grep '已确认详情' | grep -oE '[0-9,]+' | head -1)
     echo "[$(date '+%F %T')] 同步结束 rc=$rc（已确认详情 ${scanned:-?}）" >> "$LOG"
+    sleep "$INTERVAL"
 done
