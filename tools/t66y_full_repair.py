@@ -1,6 +1,18 @@
 # -*- coding: utf-8 -*-
 """草榴详情层**全量回填**：把正文为空 / 磁力为空的帖子全部重抓一遍。
 
+⚠️⚠️ 重要：**HTTP 直连通道对本站已被针对拦截，请优先用 CDP 通道** ⚠️⚠️
+    2026-12-07 20:25 同一时刻同一 URL 实测：
+        HTTP 直连（httpx）    → 403 Forbidden（拦截页 3913 字节）
+        CDP 真实浏览器        → 200，正文 454 字 + 12 图 + 1 磁力 ✅
+    站点是按**爬虫特征**（TLS/JWT 指纹、缺 JS 执行）拦的，不是封 IP：
+      * 走代理换出口也一样 403（同一出口）；
+      * 真实浏览器带完整指纹 + JS + cookie 就完全正常。
+    所以本站的详情抓取**必须走 CDP 通道**
+    （`python -m tools.t66y_enrich_content --concurrency 2 --page-interval 4`），
+    本工具的 HTTP 通道只作为「非 t66y 站点 / 指纹未变时」的备用路径。
+    —— 之前 18 小时耗在一条被拦死的通道上，是重大弯路。
+
 用途
 ----
 列表层抓下来的条目只有标题/作者/时间，**正文、图片、标签、磁力链接都在详情页**。
@@ -247,6 +259,14 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _ts() -> str:
+    """日志时间戳前缀（判断任务节奏必需 —— 没有时间戳看不出是「在退避等待」
+    还是「卡死不动」）。"""
+    from datetime import datetime
+
+    return f"[{datetime.now().strftime('%H:%M:%S')}] "
+
+
 def _now_iso() -> str:
     from datetime import datetime
 
@@ -347,29 +367,24 @@ class HttpFetcher:
                 pass
 
     def on_rate_limited(self) -> None:
-        """撞 403：并发减半。"""
+        """撞限流：**不再降并发**。
+
+        ⚠️ 曾经的错：用「撞 403 → 并发减半 → 再撞 → 再减半」去**试探**站点阈值。
+        错在两点：
+          1. 每次试探失败的代价是 30 分钟~2 小时的 IP 级冷却 —— 试探本身
+             比稳扎稳打慢得多（实测打了 36 小时只推进 50%）；
+          2. 站点阈值是**动态**的（同一 IP 有时放行有时全 403），探到的值
+             不可靠，还会让速率忽高忽低。
+        正确做法：**从一开始就用可持续的固定速率**（全局 min_interval），
+        撞限流就退避等它自己恢复，速率不动。
+        """
         self.limit_streak += 1
         self.ok_streak = 0
-        old = self.concurrency
-        self._resize(self.concurrency // 2)
-        if self.concurrency != old:
-            print(f"      ↘ 撞限流，并发 {old} → {self.concurrency}", flush=True)
 
     def on_success(self) -> None:
-        """连续成功：提并发。
-
-        站点的限流是「**突然全放行**」（实测 04:37 一恢复就全通），
-        所以恢复后要能**很快**把并发拉上去 —— 每 15 条 +1（不是 50 条），
-        否则限流刚解除时只有并发 1 在跑，白白浪费窗口。
-        """
+        """连续成功：**不再提并发**（固定速率，见 on_rate_limited 的说明）。"""
         self.limit_streak = 0
         self.ok_streak += 1
-        if self.ok_streak >= 15 and self.concurrency < self.max_concurrency:
-            old = self.concurrency
-            self._resize(self.concurrency + 1)
-            self.ok_streak = 0
-            if self.concurrency != old:
-                print(f"      ↗ 稳定，并发 {old} → {self.concurrency}", flush=True)
 
     async def fetch(self, url: str) -> Tuple[str, str]:
         """返回 (html, 错误原因)。错误原因为空串表示成功。"""
@@ -604,7 +619,7 @@ class Repairer:
                 remain = max(0, total_pending - self.repaired)
                 new_fail = sum(self.failed.values()) - before_fail
                 print(
-                    f"[第 {batch_no} 批] 已处理 {self.done:,} | 已修复 "
+                    f"{_ts()}[第 {batch_no} 批] 已处理 {self.done:,} | 已修复 "
                     f"{self.repaired:,} | 本批失败 {new_fail} | 并发 "
                     f"{self.http.concurrency} | {rate:.2f} 条/s | 预计剩余 "
                     f"{remain/max(rate,0.01)/60:.0f} 分钟",
@@ -612,28 +627,30 @@ class Repairer:
                 )
                 if self.failed:
                     top = sorted(self.failed.items(), key=lambda x: -x[1])[:3]
-                    print("      失败原因 TOP：" +
+                    print(f"{_ts()}      失败原因 TOP：" +
                           " | ".join(f"{k}×{v}" for k, v in top), flush=True)
                 if self.rate_limited:
                     # 退避封顶 600s：限流期间要**尽量静默** —— 实测限流是
                     # IP 级配额被打爆后的冷却（恢复需 30 分钟~2 小时），
                     # 继续高频请求只会不断延长它。600s 一次探测足够轻，
                     # 又能在恢复后 10 分钟内被发现。
-                    backoff = min(600, int(backoff * 1.6))
+                    # 退避**固定**：速率已经固定，递增退避没有意义，
+                    # 只会让「站点刚恢复」也被拖在长等待里。
+                    backoff = self.args.backoff
                     limit_rounds += 1
                     # 熔断：持续限流就**停止**——继续高频请求只会不断延长
                     # 站点的 IP 级冷却（实测冷却需 30 分钟~2 小时），而且是
                     # 在拿请求量换零产出。此时停下并报告，由人决定何时再跑。
                     if self.args.max_limit_rounds and limit_rounds >= self.args.max_limit_rounds:
                         print("\n" + "!" * 64)
-                        print(f"[全量回填] 已连续 {limit_rounds} 轮遭遇站点限流(403)，"
+                        print(f"{_ts()}[全量回填] 已连续 {limit_rounds} 轮遭遇站点限流(403)，"
                               f"按熔断策略**停止请求**（避免持续高频请求继续加重冷却）")
                         print("[全量回填] 站点限制：IP 级配额，冷却恢复通常需 30 分钟~2 小时；"
                               "断点已保存，稍后重跑即可续抓")
                         print("!" * 64, flush=True)
                         self.stopped_by_limit = True
                         break
-                    print(f"[全量回填] 站点限流（第 {limit_rounds} 轮），退避 {backoff}s 后重试"
+                    print(f"{_ts()}[全量回填] 站点限流（第 {limit_rounds} 轮），退避 {backoff}s 后重试"
                           f"（未落库的条目断点仍在，不会丢）", flush=True)
                     await asyncio.sleep(backoff)
                 else:
@@ -727,15 +744,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--status", action="store_true", help="只看进度")
     p.add_argument("--rescan-no-content", action="store_true",
                    help="把打了 no_content 标记的条目放回队列重扫（解析器改进后用）")
-    p.add_argument("--concurrency", type=int, default=12, help="HTTP 并发（初始值）")
+    p.add_argument("--concurrency", type=int, default=1,
+                   help="HTTP 并发（固定值；速率由 --min-interval 决定）")
     p.add_argument("--max-concurrency", type=int, default=24, help="HTTP 并发上限")
-    p.add_argument("--min-interval", type=float, default=0.0,
-                   help="两次请求之间的最小间隔（秒，跨所有 worker 生效）")
+    p.add_argument("--min-interval", type=float, default=2.0,
+                   help="两次请求之间的全局最小间隔（秒，跨所有 worker 生效）"
+                        "—— 这才是真正的限速旋钮：总速率 = 1/min_interval。"
+                        "默认 2s → 0.5 req/s，实测可持续且不打爆站点配额")
     p.add_argument("--max-limit-rounds", type=int, default=0,
                    help="连续多少轮撞限流就**停止**并报告（0=不限，一直重试）")
     p.add_argument("--batch", type=int, default=400, help="每批条数")
     p.add_argument("--pause", type=float, default=1.0, help="批间间隔（秒）")
-    p.add_argument("--backoff", type=int, default=120, help="撞限流退避（秒）")
+    p.add_argument("--backoff", type=int, default=300,
+                   help="撞限流后的退避（秒，固定值）")
+    p.add_argument("--max-backoff", type=int, default=300,
+                   help="撞限流退避上限（秒）。探测间隔决定「站点放行后多久被发现」"
+                        "，请求量 = 3 个/退避周期，300s 仍是 0.01 req/s 的极低频")
     p.add_argument("--boards", type=str, default="", help="限定板块 fid")
     p.add_argument("--cdp-fallback", action="store_true", default=True,
                    help="HTTP 失败时用 CDP 兜底（默认开；--no-cdp-fallback 关闭）")

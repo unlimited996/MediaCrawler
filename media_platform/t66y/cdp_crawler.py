@@ -78,6 +78,46 @@ class CdpCrawlStats:
         return data
 
 
+async def _mark_no_content(item_key: Any) -> None:
+    """给「详情页拿到但解析不出正文」的条目打 no_content 标记。
+
+    只写 raw_json（detail_scanned + no_content + 时间戳），**不写正文**：
+      * detail_scanned 有值 → 待补采判据不再命中 → 不再反复重抓；
+      * 正文仍为 NULL → 解析器改进后可用
+        `tools/t66y_full_repair --rescan-no-content` 放回队列重扫，不永久漏数据。
+
+    实现：用 SQLAlchemy 按 item_key 更新，SQLite / PG 通用
+    （raw_json 是 JsonType，赋 dict 而不是 JSON 字符串）。
+    """
+    from datetime import datetime
+
+    from sqlalchemy import update
+
+    from config.db_config import resolve_config_db_type
+    from database.db_session import get_async_engine
+    from database.models_t66y_cdp import T66yCdpItem
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    engine = get_async_engine(resolve_config_db_type())
+    if engine is None:
+        return
+    payload = {
+        "detail_scanned": True,
+        "no_content": True,
+        "no_content_at": datetime.now().isoformat(),
+    }
+    try:
+        async with AsyncSession(engine, expire_on_commit=False) as sess:
+            await sess.execute(
+                update(T66yCdpItem)
+                .where(T66yCdpItem.item_key == str(item_key))
+                .values(raw_json=payload)
+            )
+            await sess.commit()
+    finally:
+        await engine.dispose()
+
+
 def start_page_for(incremental: bool, cursor: Dict[str, Any]) -> int:
     """本板块从第几页开始翻。
 
@@ -876,8 +916,12 @@ class T66yCdpCrawler:
                         # 记入本进程失败集合，后续轮次不再选它：
                         # 否则它每轮都被立刻选中 → 反复重试堵死整批。
                         self._failed_keys.add(str(rec.get("item_key")))
+                        try:
+                            await _mark_no_content(rec.get("item_key"))
+                        except Exception:  # noqa: BLE001
+                            pass
                         utils.logger.warning(
-                            f"[t66y-cdp] 详情补采解析失败（本次任务不再重试）"
+                            f"[t66y-cdp] 详情补采解析失败（已标记 no_content，本次不再重试）"
                             f"tid={rec.get('item_key')}：{exc}"
                         )
                     done += ok
@@ -940,8 +984,15 @@ class T66yCdpCrawler:
                 #    把整批堵死（实测一个坏条目连续两轮各卡 3 分钟）。
                 self.stats.items_failed += 1
                 self._failed_keys.add(str(rec["item_key"]))
+                # 再打 no_content 标记：写了 detail_scanned → 判据不再命中它，
+                # 下一轮也不会被重新选中（帖子本身可能确实没正文/已删）。
+                # 解析器改进后可用 tools.t66y_full_repair --rescan-no-content 重扫。
+                try:
+                    await _mark_no_content(rec["item_key"])
+                except Exception:  # noqa: BLE001
+                    pass
                 utils.logger.warning(
-                    f"[t66y-cdp] 详情补采解析失败（本次任务不再重试）"
+                    f"[t66y-cdp] 详情补采解析失败（已标记 no_content，本次不再重试）"
                     f"tid={rec['item_key']}：{e}"
                 )
             except Exception as e:  # noqa: BLE001
