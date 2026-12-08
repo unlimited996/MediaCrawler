@@ -682,6 +682,115 @@ class MembershipGrant(BaseRecipe, TimestampMixin):
     )
 
 
+# ---------------------------------------------------------------------------
+# 24. 用户自建菜谱（原版分包 pkg-user-dish：我的菜谱）
+# ---------------------------------------------------------------------------
+class UserDish(BaseRecipe, TimestampMixin):
+    """「我的菜谱」主表。与官方 recipe 表隔离：自建菜可被用户随意改删，
+    不能污染官方目录（recipe.id 是全端深链主键，重名会串数据）。
+
+    - dish_id 形如 ``ud_<24 hex>``，与官方 ``分类/菜名`` id 不重叠，
+      客户端合池后按前缀识别「我的」分区。
+    - revision 乐观锁：保存时客户端带上读到的 revision，服务端 CAS 更新，
+      多端同时编辑不会互相覆盖（原版 expectedRevision 语义）。
+    - 配额按 active + archived 全量计数（原版：停用也计入额度），
+      free=20 / member=40（userDishQuota 的 DEFAULT_FREE_LIMIT / MEMBER_LIMIT）。
+    - recipe 整条 JSONB：食材/步骤/标签结构随客户端演进，不建子表，
+      避免每加一个字段就改三张表；查询只按 device_id/状态，不需要拆列。
+    """
+
+    __tablename__ = "user_dish"
+
+    dish_id = Column(String(40), primary_key=True)                    # ud_<24hex>
+    device_id = Column(String(64), nullable=False)
+    title = Column(String(120), nullable=False)
+    status = Column(String(16), nullable=False, server_default="active")
+    recommend_enabled = Column(Boolean, nullable=False, server_default="true")
+    complete = Column(Boolean, nullable=False, server_default="false")
+    revision = Column(Integer, nullable=False, server_default="1")
+    # 整条菜谱（含 ingredientList / stepList / tags / cover 等，与客户端同构）
+    recipe = Column(JsonType, nullable=False, default=dict)
+    # 来源：manual=手写 / import=链接或文字导入
+    origin = Column(String(16), nullable=False, server_default="manual")
+    # 请求幂等键：同 device + request_id 重复提交返回既有行，不重复建档
+    last_request_id = Column(String(64))
+    archived_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint("status IN ('active','archived')",
+                        name="ck_user_dish_status_enum"),
+        CheckConstraint("origin IN ('manual','import')",
+                        name="ck_user_dish_origin_enum"),
+        UniqueConstraint("device_id", "last_request_id",
+                         name="uq_user_dish_request"),
+        Index("idx_user_dish_device", "device_id", "status", "updated_at"),
+        {"schema": SCHEMA},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 25. 公开菜谱分享（原版 pkg-user-dish：shared/detail 公开页）
+# ---------------------------------------------------------------------------
+class UserDishShare(BaseRecipe, TimestampMixin):
+    """自建菜谱的公开分享记录。
+
+    与 UserDish 一对一但独立成表：分享是可撤销的对外状态，
+    撤销后公开页要留痕（原版「自用菜谱分享已关闭，请返回首页。」）。
+    share_code 是公开页短码，不含 device_id，拿到码就能读，
+    因此只暴露 share 快照里的展示字段，不暴露作者设备号。
+    """
+
+    __tablename__ = "user_dish_share"
+
+    share_code = Column(String(32), primary_key=True)                 # 8~32 位短码
+    dish_id = Column(String(40),
+                     ForeignKey(f"{SCHEMA}.user_dish.dish_id", ondelete="CASCADE"),
+                     nullable=False)
+    device_id = Column(String(64), nullable=False)
+    # 分享时刻的菜谱快照：菜谱后续被改，线上分享内容不跟着变（可预期）
+    snapshot = Column(JsonType, nullable=False, default=dict)
+    title = Column(String(120), nullable=False)
+    revoked = Column(Boolean, nullable=False, server_default="false")
+    view_count = Column(Integer, nullable=False, server_default="0")
+    revoked_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("dish_id", name="uq_user_dish_share_dish"),
+        Index("idx_user_dish_share_device", "device_id", "revoked"),
+        {"schema": SCHEMA},
+    )
+
+
+# ---------------------------------------------------------------------------
+# 26. 导入尝试流水（原版 IMPORT_* 错误码的服务端落点）
+# ---------------------------------------------------------------------------
+class UserDishImportLog(BaseRecipe):
+    """一次导入尝试（下厨房链接 / 纯文字）。
+
+    失败也记：原版 IMPORT_NOT_RECIPE / IMPORT_ACCESS_REQUIRED 等提示
+    依赖服务端判定，需要能复盘「为什么被判成不是菜谱」，
+    同时给配额之外的频率限流提供依据。
+    """
+
+    __tablename__ = "user_dish_import_log"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    device_id = Column(String(64), nullable=False)
+    source_type = Column(String(16), nullable=False)                  # link / text
+    source_ref = Column(String(500))                                  # 链接或文字前 500 字
+    ok = Column(Boolean, nullable=False, server_default="false")
+    error_code = Column(String(32))
+    dish_id = Column(String(40))
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("source_type IN ('link','text')",
+                        name="ck_user_dish_import_source"),
+        Index("idx_user_dish_import_device", "device_id", "created_at"),
+        {"schema": SCHEMA},
+    )
+
+
 #: 建表/校验时按依赖顺序使用
 ALL_TABLES = (
     RecipeCategory, RecipeTag, Recipe, RecipeIngredient, RecipeStep,
@@ -702,4 +811,6 @@ ALL_TABLES = (
     UserIngredient,
     # v4.5：会员兑换台账（ENTITLEMENT 批次 6）
     MembershipGrant,
+    # v5.0：我的菜谱（自建 / 公开分享 / 导入流水）
+    UserDish, UserDishShare, UserDishImportLog,
 )
