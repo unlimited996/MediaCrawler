@@ -125,6 +125,9 @@ class Recipe(BaseRecipe, TimestampMixin):
     source = Column(String(32))
     # 上新时间：发现页「最新」排序用
     published_at = Column(DateTime(timezone=True))
+    # 注意事项原文（小程序 data/dishes_full.tips）：详情页「注意事项」整块的内容。
+    # 618/781 覆盖，空表示这道菜没有注意事项。
+    tips = Column(Text)
 
     category = relationship("RecipeCategory", back_populates="recipes", lazy="noload")
     ingredients = relationship(

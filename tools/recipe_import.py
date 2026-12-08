@@ -243,6 +243,7 @@ async def import_catalog(
             title=r["title"],
             category_id=r["categoryId"],
             cover_key=r.get("coverKey"),
+            tips=r.get("tips"),
             process_key=r.get("processKey"),
             intro=r.get("intro"),
             servings=int(r.get("servings") or 1),
