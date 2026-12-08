@@ -22,7 +22,9 @@
     "dataBrowser": "FILES",
     "config": "CONFIG",
     "queue": "QUEUE",
-    "stanceTags": "Stance Tags"
+    "stanceTags": "Stance Tags",
+    "t66y": "T66Y (HTTP)",
+    "t66yCdp": "T66Y Forum"
   },
   "action": {
     "loading": "Loading...",

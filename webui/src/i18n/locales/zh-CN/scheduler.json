@@ -62,7 +62,9 @@
     "headless": "无头模式",
     "ignoreRiskCooldown": "忽略风控冷却",
     "cookies": "Cookie（留空则用账号池）",
-    "enabled": "启用"
+    "enabled": "启用",
+    "typeBoard": "按板块抓取",
+    "targetBoardHint": "板块 fid 列表，逗号分隔（如 2,15,4,5）；留空=全部"
   },
   "next": "下次执行",
   "last": "上次执行",

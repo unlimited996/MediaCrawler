@@ -89,6 +89,11 @@ async def list_dimensions(platform: str = "xhs"):
             {"key": "account", "task_type": "account",
              "target_kind": "account_id",
              "behaviors": ["likes", "collects"]},
+            # 草榴社區：按板块（fid）抓取。target 是逗号分隔的板块 fid 列表，
+            # 走独立的 CDP 浏览器链路（tools/t66y_cdp_cli），不走 main.py 平台框架。
+            {"key": "board", "task_type": "board",
+             "target_kind": "board_fids",
+             "platforms": ["t66y"]},
         ],
         "accounts": accounts,
     }

@@ -206,3 +206,16 @@ deploy/.env
 deploy/synology/docker-compose.prefilled.yml
 
 _t_*.json
+
+# 工具链自动生成的本地记忆目录（每个开发机的内容都不同，不该进仓库）
+.ai-memory/
+
+# SQLite 的 WAL 副产物与本地备份（抓取过程中会持续产生）
+*.db-shm
+*.db-wal
+*.bak_t66y
+*.bak
+
+# 验证截图（不入库）
+prod_*.png
+cdp_new_ui.png

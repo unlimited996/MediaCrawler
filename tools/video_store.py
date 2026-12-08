@@ -18,16 +18,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import time
 import os
 import shutil
 import tempfile
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from database.models_v2 import VideoAsset
 from tools import utils
@@ -48,8 +50,76 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def video_settings(session):
-    """复用当前启用的 S3 配置，只把 Bucket 换成 videos（凭据/endpoint 不变）。"""
+#: 每条转储的过程日志（JSONL，已随 ./logs 挂载，容器重启可回溯）
+_EVENT_LOG = Path(__file__).resolve().parents[1] / "logs" / "video_transfer.jsonl"
+
+#: 正在处理的任务（用于「界面终止」时取消协程）
+_RUNNING: Dict[int, "asyncio.Task"] = {}
+#: 已请求终止的记录 id
+_CANCEL: set = set()
+
+
+class VideoCancelled(Exception):
+    """用户手动终止了转储。"""
+
+
+def log_event(row_id: int, message: str) -> None:
+    """追加一条转储过程日志（失败不影响主流程）。"""
+    try:
+        _EVENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        rec = {"at": datetime.now(timezone.utc).astimezone()
+                      .strftime("%Y-%m-%d %H:%M:%S"),
+               "id": int(row_id), "msg": str(message)[:500]}
+        with open(_EVENT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def read_events(row_id: int, limit: int = 200) -> List[Dict[str, Any]]:
+    """读某条记录最近的日志（倒序文件里最多扫 4000 行）。"""
+    if not _EVENT_LOG.exists():
+        return []
+    try:
+        lines = _EVENT_LOG.read_text(
+            encoding="utf-8", errors="replace").splitlines()[-4000:]
+    except Exception:
+        return []
+    out: List[Dict[str, Any]] = []
+    for raw in lines:
+        try:
+            rec = json.loads(raw)
+        except Exception:
+            continue
+        if int(rec.get("id") or 0) == int(row_id):
+            out.append(rec)
+    return out[-limit:]
+
+
+def _check_cancel(row_id: int) -> None:
+    if row_id in _CANCEL:
+        raise VideoCancelled("已手动终止")
+
+
+def internal_endpoint() -> str:
+    """容器内直连对象存储的地址（``S3_INTERNAL_ENDPOINT``），未配置返回空串。
+
+    群晖这类环境里，容器访问自家公网域名会走 NAT 回流：大包/长连接容易被掐断，
+    表现为上传 ``ConnectionClosedError``、播放 0kb/s。配上局域网 IP 或同一个
+    docker 网络的容器名（如 ``http://dxflrs-garage:3900``）后，容器内读写走内网，
+    既快又稳。**预签名 URL 仍必须用公网 endpoint 生成**，否则浏览器访问不到。
+    """
+    return os.getenv("S3_INTERNAL_ENDPOINT", "").strip().rstrip("/")
+
+
+async def video_settings(session, bucket: Optional[str] = None, *,
+                         internal: bool = False):
+    """复用当前启用的 S3 配置，只把 Bucket 换成视频桶（凭据不变）。
+
+    `bucket` 传入时以它为准——数据库里记录的是「实际写进哪个桶」，
+    读对象/删对象必须按记录走，不能再用默认视频桶去猜。
+    `internal=True` 时把 endpoint 换成 `S3_INTERNAL_ENDPOINT`（容器内读写用）。
+    """
     from tools.media_backup import active_settings
     from tools.s3_client import S3Settings
 
@@ -57,7 +127,55 @@ async def video_settings(session):
     if cfg is None:
         raise RuntimeError("未配置可用的 S3 存储")
     base: S3Settings = cfg["settings"]
-    return replace(base, bucket=VIDEO_BUCKET), cfg.get("config_id")
+    if internal:
+        ep = internal_endpoint()
+        if ep and ep != base.endpoint:
+            # fast_fail：内网不通时 2s 内失败、不重试，立刻回退公网，
+            # 避免每个 8MB 分片都耗 50s 把上传卡死
+            base = replace(base, endpoint=ep, fast_fail=True)
+    return replace(base, bucket=bucket or VIDEO_BUCKET), cfg.get("config_id")
+
+
+async def _bucket_usable(settings) -> bool:
+    """探测某个桶当前能否读写（head → list → create 三级尝试）。"""
+    from tools.s3_client import call
+
+    for op, kwargs in (
+        ("head_bucket", {"Bucket": settings.bucket}),
+        ("list_objects_v2", {"Bucket": settings.bucket, "MaxKeys": 1}),
+        ("create_bucket", {"Bucket": settings.bucket}),
+    ):
+        try:
+            await call(settings, op, **kwargs)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+async def video_target(session):
+    """选定可写的视频落地目标，返回 `(settings, key_prefix)`。
+
+    优先用独立的 `videos` 桶；但对象存储常常不给我们建桶权限
+    （Garage 里这把 key 只被授权到某个已存在的桶，建桶会直接报错），
+    此时自动退回**当前图片备份所用的桶**，用 `videos/` 前缀隔离，
+    保证视频转储不会因为「没有独立桶」而整体不可用。
+    """
+    from tools.media_backup import active_settings
+    from tools.s3_client import S3Settings
+
+    cfg = await active_settings(session)
+    if cfg is None:
+        raise RuntimeError("未配置可用的 S3 存储")
+    base: S3Settings = cfg["settings"]
+    if VIDEO_BUCKET and VIDEO_BUCKET != base.bucket:
+        candidate = replace(base, bucket=VIDEO_BUCKET)
+        if await _bucket_usable(candidate):
+            return candidate, ""
+        utils.logger.warning(
+            f"[video_store] 桶 {VIDEO_BUCKET} 不存在且建桶失败，"
+            f"退回 {base.bucket}/videos/ 前缀（如需独立桶请在对象存储侧创建并授权）")
+    return base, "videos/"
 
 
 async def ensure_bucket(settings) -> None:
@@ -160,7 +278,8 @@ async def _transcode_hls_url(url: str, dst: Path) -> Dict[str, Any]:
             "source_kind": "hls"}
 
 
-async def archive_video(session, row: VideoAsset, settings) -> Dict[str, Any]:
+async def archive_video(session, row: VideoAsset, settings,
+                        key_prefix: str = "") -> Dict[str, Any]:
     """单条转储：下载 → 归一化 → 上传 → 校验。成功写回准确的原始大小。"""
     from media_downloader.ffmpeg import (
         probe_video, normalize_video,
@@ -174,6 +293,8 @@ async def archive_video(session, row: VideoAsset, settings) -> Dict[str, Any]:
 
     row.status = "uploading"
     await session.commit()
+    log_event(row.id, f"开始转储：{row.source_url[:80]}")
+    _check_cancel(row.id)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="mc_video_"))
     try:
@@ -190,9 +311,17 @@ async def archive_video(session, row: VideoAsset, settings) -> Dict[str, Any]:
                         info = await _transcode_hls_url(url, src)
                         shutil.move(str(src), str(out))
                     else:
+                        log_event(row.id, "下载中…")
                         info = await _fetch_to_file(client, url, src)
+                        log_event(row.id, f"下载完成：{info.get('size')} 字节")
+                        _check_cancel(row.id)
                         probe = await probe_video(src)
+                        log_event(row.id, f"归一化：源 {probe.get('codec_v') or '?'}/"
+                                           f"{probe.get('codec_a') or '-'}")
                         norm = await normalize_video(src, out, probe)
+                        log_event(row.id, "重封装完成（无需重编码）"
+                                  if norm.get("remuxed") else "转码完成")
+                        _check_cancel(row.id)
                         out = Path(norm["path"])
                         info["transcoded"] = bool(norm.get("transcoded"))
                         if not norm.get("available"):
@@ -210,11 +339,39 @@ async def archive_video(session, row: VideoAsset, settings) -> Dict[str, Any]:
                 original_size = int(info["size"])
                 stored_size = out.stat().st_size
                 checksum = await asyncio.to_thread(_sha256_file, out)
-                key = f"{row.platform}/videos/{row.content_id}/{checksum[:16]}.mp4"
+                key = f"{key_prefix}{row.platform}/{row.content_id}/{checksum[:16]}.mp4"
 
+                log_event(row.id, f"上传 {stored_size} 字节 → {settings.bucket}/{key}")
                 await ensure_bucket(settings)
-                await upload_file(settings, str(out), key, "video/mp4")
-                obj = await head_object(settings, key)
+                # 容器内上传优先走内网 endpoint（NAT 回流链路上大包长连接会被掐断，
+                # 报 ConnectionClosedError）。内网不可用时自动回退公网配置。
+                from tools.s3_client import _is_connection_error
+
+                upload_settings, _ = await video_settings(
+                    session, bucket=settings.bucket, internal=True)
+                using_internal = upload_settings.endpoint != settings.endpoint
+                log_event(row.id, "上传端点：" + (
+                    f"内网 {upload_settings.endpoint}" if using_internal
+                    else f"{upload_settings.endpoint}（未配置内网或与公网相同）"))
+                upload_t0 = time.monotonic()
+                try:
+                    await upload_file(upload_settings, str(out), key, "video/mp4")
+                except Exception as e:
+                    if using_internal and _is_connection_error(e):
+                        utils.logger.warning(
+                            "[video_store] 内网上传失败，回退公网 endpoint：%s", e)
+                        log_event(row.id, "内网不可用（"
+                                  f"{type(e).__name__}），已回退公网，"
+                                  f"耗时 {time.monotonic() - upload_t0:.1f}s")
+                        upload_settings = settings
+                        upload_t0 = time.monotonic()
+                        await upload_file(settings, str(out), key, "video/mp4")
+                    else:
+                        raise
+                log_event(row.id, f"上传完成，耗时 {time.monotonic() - upload_t0:.1f}s"
+                                  + ("（公网）" if upload_settings.endpoint == settings.endpoint
+                                     else "（内网）"))
+                obj = await head_object(upload_settings, key)
                 if obj is None:
                     raise RuntimeError("上传后 head_object 查无此对象")
                 if obj.get("ContentLength") is not None:
@@ -240,9 +397,13 @@ async def archive_video(session, row: VideoAsset, settings) -> Dict[str, Any]:
                 utils.logger.info(
                     f"[video_store] 已转储 {row.content_id} → {settings.bucket}/{key} "
                     f"原始 {original_size}B / 存储 {stored_size}B")
+                log_event(row.id, f"转储完成：{settings.bucket}/{key}"
+                                  f"（原始 {original_size}B / 存储 {stored_size}B）")
                 return {"ok": True, "id": row.id,
                         "original_size_bytes": original_size,
                         "stored_size_bytes": stored_size}
+            except VideoCancelled:
+                raise
             except Exception as e:
                 last_error = f"{type(e).__name__}: {e}"
                 utils.logger.warning(
@@ -252,11 +413,18 @@ async def archive_video(session, row: VideoAsset, settings) -> Dict[str, Any]:
                         p.unlink(missing_ok=True)
                 continue
         raise RuntimeError(last_error or "没有可用的视频源地址")
+    except VideoCancelled:
+        row.status = "cancelled"
+        row.last_error = "已手动终止"
+        await session.commit()
+        log_event(row.id, "已手动终止")
+        return {"ok": False, "id": row.id, "error": "已手动终止", "cancelled": True}
     except Exception as e:
         row.status = "failed"
         row.retry_count = int(row.retry_count or 0) + 1
         row.last_error = str(e)[:1000]
         await session.commit()
+        log_event(row.id, f"失败：{row.last_error}")
         return {"ok": False, "id": row.id, "error": row.last_error}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -270,32 +438,324 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+async def _story_video_sources(session, story_id: int) -> Dict[str, Any]:
+    """解析某条 story 可用的视频源。
+
+    优先用抓取时已落在 `story_chapter.ext.video_url` 的直链（抓取当时最可信）；
+    存量帖没有该字段时（早期 SSR 驼峰字段解析为空）再免登录拉一次详情页补解析。
+    返回 `{"platform","content_id","source_url","backup_urls"}` 或 `{"error": ...}`。
+    """
+    from database.models_v2 import SourceSite, StoryChapter
+
+    row = (await session.execute(
+        select(StoryChapter, SourceSite.code)
+        .join(SourceSite, SourceSite.id == StoryChapter.source_site_id)
+        .where(StoryChapter.story_id == story_id,
+               StoryChapter.deleted_at.is_(None))
+        .order_by(StoryChapter.seq_no)
+        .limit(1)
+    )).first()
+    if row is None:
+        return {"error": "内容不存在或已删除"}
+    chapter, platform = row[0], row[1]
+    ext = chapter.ext if isinstance(chapter.ext, dict) else {}
+    note_type = str(ext.get("type") or "")
+    content_id = str(chapter.source_content_id or "")
+    urls = [u.strip() for u in
+            str(ext.get("video_url") or "").split(",") if u.strip()]
+
+    # 已知是图文帖就别白跑一次网络请求
+    if note_type and note_type != "video":
+        return {"error": "该内容不是视频帖"}
+
+    # 优先重新解析 SSR：ext.video_url 是抓取当时写死的候选顺序，老数据把
+    # originVideoKey（HEVC 原片）排在最前，必然触发重编码；SSR 能拿到 h264
+    # 兼容档，下载后直接 `-c copy`。只有 SSR 不可用（token 过期/网络）才退回 ext。
+    if chapter.source_url:
+        try:
+            from media_platform.xhs.media import extract_video_urls
+            from media_platform.xhs.ssr import fetch_note_by_url
+
+            data = await fetch_note_by_url(chapter.source_url)
+            item = data.get("note_item") or {}
+            note_type = str(item.get("type") or note_type)
+            ssr_urls = extract_video_urls(item)
+            if ssr_urls:
+                urls = ssr_urls
+        except Exception as e:
+            utils.logger.warning(
+                "[video_store] SSR 重解析失败，退回 ext 直链：%s", e)
+
+    if note_type and note_type != "video":
+        return {"error": "该内容不是视频帖"}
+    if not urls:
+        return {"error": "没有解析到可用的视频直链"}
+    return {"platform": platform or "xhs", "content_id": content_id,
+            "source_url": urls[0], "backup_urls": urls[1:]}
+
+
+async def backfill_story(session, story_id: int) -> Dict[str, Any]:
+    """按 story 补建一条转储登记（幂等）。视频下载交给批处理，不阻塞请求。"""
+    info = await _story_video_sources(session, story_id)
+    if info.get("error"):
+        return {"ok": False, "error": info["error"]}
+    vid = await enqueue_video(
+        session, platform=info["platform"], content_id=info["content_id"],
+        source_url=info["source_url"], story_id=story_id,
+        backup_urls=info.get("backup_urls") or [])
+    await session.commit()
+    if vid is None:
+        return {"ok": False, "error": "视频登记失败"}
+    row = (await session.execute(
+        select(VideoAsset).where(VideoAsset.id == vid)
+    )).scalar_one()
+    return {"ok": True, "id": row.id, "status": row.status,
+            "content_id": info["content_id"]}
+
+
+_STALE_UPLOAD_MIN = int(os.getenv("VIDEO_STALE_UPLOAD_MIN", "15"))
+_ARCHIVE_TIMEOUT = float(os.getenv("VIDEO_ARCHIVE_TIMEOUT", "600"))
+_BATCH_CONCURRENCY = int(os.getenv("VIDEO_BATCH_CONCURRENCY", "2"))
+
+
+#: 本进程正在处理的记录 → 领取时刻（monotonic）。用于区分「真在跑」与「僵尸」。
+_STARTED_AT: Dict[int, float] = {}
+
+
+async def reap_stale_uploading(session) -> int:
+    """回收僵尸 uploading 记录。
+
+    进程崩溃 / 容器重启会把记录永久留在 uploading（批量只捡 pending/failed），
+    表现为「一直转码中」且永不重试，超过阈值就重新排队。
+
+    注意判据必须是「本进程没在跑」而不是只看 created_at —— 一条排队很久的
+    pending 被领取后 created_at 仍是旧的，只看时间会把它立刻打回 pending，
+    造成同一条被反复领取、永远跑不完。
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=_STALE_UPLOAD_MIN)
+    rows = (await session.execute(
+        select(VideoAsset.id).where(
+            VideoAsset.status == "uploading",
+            VideoAsset.created_at < cutoff,
+        )
+    )).scalars().all()
+    stale = [rid for rid in rows if rid not in _STARTED_AT]
+    if not stale:
+        return 0
+    res = await session.execute(
+        update(VideoAsset)
+        .where(VideoAsset.id.in_(stale), VideoAsset.status == "uploading")
+        .values(status="pending", last_error="上传中断，已重新排队")
+    )
+    await session.commit()
+    reaped = res.rowcount or 0
+    if reaped:
+        utils.logger.warning("[video_store] 回收 %d 条僵尸 uploading 记录", reaped)
+    return reaped
+
+
+async def _mark_failed(row_id: int, message: str) -> None:
+    """把一条记录标记为失败（独立 session，失败不影响批处理）。"""
+    try:
+        async with _v2_session() as s:
+            if s is None:
+                return
+            row = (await s.execute(
+                select(VideoAsset).where(VideoAsset.id == row_id)
+            )).scalar_one_or_none()
+            if row is None or row.status == "uploaded":
+                return
+            row.status = "failed"
+            row.last_error = message[:500]
+            row.retry_count = (row.retry_count or 0) + 1
+            await s.commit()
+    except Exception as e:
+        utils.logger.warning("[video_store] 标记失败记录出错 #%s: %s", row_id, e)
+
+
+async def _mark_cancelled(row_id: int) -> None:
+    """把一条记录标记为手动终止（独立 session）。"""
+    try:
+        async with _v2_session() as s:
+            if s is None:
+                return
+            row = (await s.execute(
+                select(VideoAsset).where(VideoAsset.id == row_id)
+            )).scalar_one_or_none()
+            if row is None or row.status in ("uploaded", "cancelled"):
+                return
+            row.status = "cancelled"
+            row.last_error = "已手动终止"
+            await s.commit()
+            log_event(row_id, "已手动终止")
+    except Exception as e:
+        utils.logger.warning("[video_store] 标记终止记录出错 #%s: %s", row_id, e)
+
+
+async def cancel_video(session, row_id: int) -> Dict[str, Any]:
+    """手动终止一条转储：标记取消 + 中断正在跑的协程。
+
+    `pending` 的直接落库；`uploading` 的会取消对应协程（下载/上传中也会中断），
+    协程被取消后 `_one` 负责把状态落成 cancelled。
+    """
+    row = (await session.execute(
+        select(VideoAsset).where(VideoAsset.id == row_id)
+    )).scalar_one_or_none()
+    if row is None:
+        return {"ok": False, "error": "记录不存在"}
+    if row.status == "uploaded":
+        return {"ok": False, "error": "该视频已转储完成，无需终止"}
+
+    _CANCEL.add(row_id)
+    task = _RUNNING.get(row_id)
+    if task is not None and not task.done():
+        task.cancel()
+    row.status = "cancelled"
+    row.last_error = "已手动终止"
+    await session.commit()
+    log_event(row_id, "手动终止")
+    return {"ok": True, "id": row_id, "status": "cancelled"}
+
+
+async def cancel_pending(session) -> Dict[str, Any]:
+    """把所有排队中/处理中的转储全部终止（界面「全部终止」）。"""
+    rows = (await session.execute(
+        select(VideoAsset).where(
+            VideoAsset.status.in_(("pending", "uploading", "failed")))
+    )).scalars().all()
+    for row in rows:
+        _CANCEL.add(row.id)
+        task = _RUNNING.get(row.id)
+        if task is not None and not task.done():
+            task.cancel()
+        row.status = "cancelled"
+        row.last_error = "已手动终止"
+        log_event(row.id, "手动终止（批量）")
+    await session.commit()
+    return {"ok": True, "cancelled": len(rows)}
+
+
+_EXEC_SEM: Optional[asyncio.Semaphore] = None
+
+
+def _exec_sem() -> asyncio.Semaphore:
+    """全局执行并发上限（跨批次共享）。"""
+    global _EXEC_SEM
+    if _EXEC_SEM is None:
+        _EXEC_SEM = asyncio.Semaphore(max(1, _BATCH_CONCURRENCY))
+    return _EXEC_SEM
+
+
+async def claim_pending(session, limit: int) -> List[int]:
+    """原子领取待处理记录：pending/failed → uploading，返回真正领到的 id。
+
+    用「条件 UPDATE + RETURNING」而不是先查后改：多个批次（后台循环 +
+    手动触发 + 多标签页）同时跑时不会重复处理同一条。
+    """
+    cand = (await session.execute(
+        select(VideoAsset.id).where(
+            VideoAsset.status.in_(("pending", "failed")),
+            VideoAsset.retry_count < VideoAsset.max_retries,
+        ).order_by(VideoAsset.id).limit(limit)
+    )).scalars().all()
+    if not cand:
+        return []
+    res = await session.execute(
+        update(VideoAsset)
+        .where(
+            VideoAsset.id.in_(cand),
+            VideoAsset.status.in_(("pending", "failed")),
+        )
+        .values(status="uploading")
+        .returning(VideoAsset.id)
+    )
+    claimed = [int(x) for x in res.scalars().all()]
+    await session.commit()
+    return claimed
+
+
 async def run_video_batch(limit: int = 5) -> Dict[str, Any]:
-    """处理 pending / 失败待重试的记录；同一时刻只允许一批（进程内锁）。"""
-    global _BATCH_LOCK
-    if _BATCH_LOCK.locked():
-        return {"running": True, "processed": 0}
-    async with _BATCH_LOCK:
-        async with _v2_session() as session:
-            if session is None:
-                return {"processed": 0, "error": "配置库不可用"}
-            rows = (await session.execute(
-                select(VideoAsset).where(
-                    VideoAsset.status.in_(("pending", "failed")),
-                    VideoAsset.retry_count < VideoAsset.max_retries,
-                ).order_by(VideoAsset.id).limit(limit)
-            )).scalars().all()
-            if not rows:
-                return {"processed": 0}
+    """领取并处理一批待转储记录。
+
+    **不再整批持锁**：以前一批没跑完，后面所有 ``run`` 都返回
+    ``{"running": true}`` 空转；一条卡住（内网不可达 / 上传重试）就把整个
+    队列堵死，界面上表现为「全部卡在排队」。现在改成
+    「原子领取 + 全局并发信号量」：
+      - 领取靠 DB 条件 UPDATE，多批次并发也不会重复；
+      - 执行受 ``_exec_sem`` 限制总并发（``VIDEO_BATCH_CONCURRENCY`` 默认 2）；
+      - 上一批还在跑，后续批次照样能领走剩余记录。
+    每条用独立 AsyncSession（AsyncSession 不能并发共用），单条超时后标记
+    失败继续，不会拖死整批。
+    """
+    async with _v2_session() as session:
+        if session is None:
+            return {"processed": 0, "error": "配置库不可用"}
+        await reap_stale_uploading(session)
+        claimed = await claim_pending(session, limit)
+        if not claimed:
+            return {"processed": 0}
+        try:
+            settings, prefix = await video_target(session)
+        except Exception as e:
+            # 领取了却拿不到存储配置：退回 pending，别让它们卡在 uploading
+            await session.execute(
+                update(VideoAsset).where(VideoAsset.id.in_(claimed))
+                .values(status="pending", last_error=f"存储不可用：{e}")
+            )
+            await session.commit()
+            return {"processed": 0, "error": str(e)}
+
+    sem = _exec_sem()
+
+    async def _one(row_id: int) -> bool:
+        async with sem:
+            _STARTED_AT[row_id] = time.monotonic()
+            task = asyncio.current_task()
+            if task is not None:
+                _RUNNING[row_id] = task
             try:
-                settings, _ = await video_settings(session)
+                if row_id in _CANCEL:
+                    await _mark_cancelled(row_id)
+                    return False
+                async with _v2_session() as s2:
+                    if s2 is None:
+                        return False
+                    row = (await s2.execute(
+                        select(VideoAsset).where(VideoAsset.id == row_id)
+                    )).scalar_one_or_none()
+                    if row is None or row.status == "uploaded":
+                        return bool(row is not None)
+                    if row.status == "cancelled":
+                        return False
+                    res = await asyncio.wait_for(
+                        archive_video(s2, row, settings, prefix),
+                        timeout=_ARCHIVE_TIMEOUT)
+                    return bool(res.get("ok"))
+            except asyncio.CancelledError:
+                await _mark_cancelled(row_id)
+                return False
+            except asyncio.TimeoutError:
+                utils.logger.warning(
+                    "[video_store] #%s 处理超时（>%ds），标记失败继续",
+                    row_id, int(_ARCHIVE_TIMEOUT))
+                await _mark_failed(row_id, f"处理超时（>{int(_ARCHIVE_TIMEOUT)}s）")
+                return False
             except Exception as e:
-                return {"processed": 0, "error": str(e)}
-            ok = 0
-            for row in rows:
-                res = await archive_video(session, row, settings)
-                ok += 1 if res.get("ok") else 0
-            return {"processed": len(rows), "succeeded": ok}
+                utils.logger.warning(
+                    "[video_store] #%s 处理失败：%s: %s",
+                    row_id, type(e).__name__, str(e)[:200])
+                await _mark_failed(row_id, f"{type(e).__name__}: {str(e)[:200]}")
+                return False
+            finally:
+                _STARTED_AT.pop(row_id, None)
+                _RUNNING.pop(row_id, None)
+                _CANCEL.discard(row_id)
+
+    results = await asyncio.gather(*[_one(rid) for rid in claimed])
+    ok = sum(1 for x in results if x)
+    utils.logger.info("[video_store] 批处理完成：%d 条，成功 %d 条",
+                      len(claimed), ok)
+    return {"processed": len(claimed), "succeeded": ok}
 
 
 _BATCH_LOCK = asyncio.Lock()
@@ -314,7 +774,8 @@ async def purge_video(session, video_id: int) -> Dict[str, Any]:
     error = ""
     if row.object_key:
         try:
-            settings, _ = await video_settings(session)
+            settings, _ = await video_settings(
+                session, bucket=row.bucket, internal=True)
             await delete_object(settings, row.object_key)
             deleted = True
         except Exception as e:

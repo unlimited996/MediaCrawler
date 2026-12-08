@@ -32,6 +32,7 @@ from base.base_crawler import AbstractApiClient
 from model.m_baidu_tieba import TiebaComment, TiebaCreator, TiebaNote
 from proxy.proxy_ip_pool import ProxyIpPool
 from tools import utils
+from tools import crawl_trace
 from tools.crawler_util import safe_int
 
 from .field import SearchNoteType, SearchSortType
@@ -253,22 +254,33 @@ class BaiduTieBaClient(AbstractApiClient):
 
         actual_proxy = proxy if proxy else self.default_ip_proxy
 
-        # Execute synchronous requests in thread pool
-        response = await asyncio.to_thread(
-            self._sync_request,
-            method,
-            url,
-            actual_proxy,
-            **kwargs
-        )
+        # 请求级追踪：贴吧是同步 requests 跑在线程池里，span 包住 to_thread 即可
+        proxy_label = (crawl_trace.mask_proxy(actual_proxy)
+                       if isinstance(actual_proxy, str) else "")
+        async with crawl_trace.request_span("tieba", method, url,
+                                            proxy=proxy_label) as span:
+            response = await asyncio.to_thread(
+                self._sync_request,
+                method,
+                url,
+                actual_proxy,
+                **kwargs
+            )
+            span.set(status=response.status_code, size=len(response.content or b""))
 
         if response.status_code != 200:
             utils.logger.error(f"Request failed, method: {method}, url: {url}, status code: {response.status_code}")
             utils.logger.error(f"Request failed, response: {response.text}")
+            if response.status_code in (403, 429):
+                crawl_trace.risk_hit("http_block", endpoint=url,
+                                     status=response.status_code)
             raise Exception(f"Request failed, method: {method}, url: {url}, status code: {response.status_code}")
 
         if response.text == "" or response.text == "blocked":
             utils.logger.error(f"request params incorrect, response.text: {response.text}")
+            crawl_trace.risk_hit("blocked", endpoint=url,
+                                 status=response.status_code,
+                                 body=crawl_trace.scrub_text(response.text, 40))
             raise Exception("account blocked")
 
         if return_ori_content:

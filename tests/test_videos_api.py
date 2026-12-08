@@ -69,10 +69,13 @@ def _request(rng: str | None = None) -> Request:
 async def test_create_returns_original_size(db, monkeypatch):
     engine, Session = db
 
-    async def fake_settings(session):
+    async def fake_settings(session, bucket=None):
         return SimpleNamespace(bucket="videos"), 1
 
-    async def fake_archive(session, row, settings):
+    async def fake_target(session):
+        return SimpleNamespace(bucket="videos"), ""
+
+    async def fake_archive(session, row, settings, key_prefix=""):
         row.status = "uploaded"
         row.object_key = "xhs/videos/abc/a.mp4"
         row.original_size_bytes = 12_345_678
@@ -82,7 +85,7 @@ async def test_create_returns_original_size(db, monkeypatch):
         return {"ok": True, "id": row.id,
                 "original_size_bytes": 12_345_678}
 
-    monkeypatch.setattr(videos.store, "video_settings", fake_settings)
+    monkeypatch.setattr(videos.store, "video_target", fake_target)
     monkeypatch.setattr(videos.store, "archive_video", fake_archive)
 
     out = await videos.create_video(videos.VideoCreate(
@@ -121,13 +124,16 @@ async def test_validation_and_404(db):
 async def test_archive_failure_maps_to_502(db, monkeypatch):
     engine, _ = db
 
-    async def fake_settings(session):
+    async def fake_settings(session, bucket=None):
         return SimpleNamespace(bucket="videos"), 1
 
-    async def fake_archive(session, row, settings):
+    async def fake_target(session):
+        return SimpleNamespace(bucket="videos"), ""
+
+    async def fake_archive(session, row, settings, key_prefix=""):
         return {"ok": False, "error": "候选地址全部失败"}
 
-    monkeypatch.setattr(videos.store, "video_settings", fake_settings)
+    monkeypatch.setattr(videos.store, "video_target", fake_target)
     monkeypatch.setattr(videos.store, "archive_video", fake_archive)
 
     with pytest.raises(HTTPException) as e:
@@ -147,7 +153,7 @@ async def test_delete_removes_record(db, monkeypatch):
         await s.commit()
         vid = (await s.execute(select(VideoAsset.id))).scalar()
 
-    async def fake_settings(session):
+    async def fake_settings(session, bucket=None):
         return SimpleNamespace(bucket="videos"), 1
 
     monkeypatch.setattr(videos.store, "video_settings", fake_settings)
@@ -164,6 +170,8 @@ async def test_delete_removes_record(db, monkeypatch):
 async def test_stream_supports_range_206(db, monkeypatch):
     import tools.s3_client as s3
 
+    # 强制走容器内字节代理，验证 fallback 路径仍支持 Range/206
+    monkeypatch.setenv("VIDEO_STREAM_MODE", "proxy")
     engine, Session = db
     async with Session() as s:
         row = VideoAsset(platform="xhs", content_id="n4",
@@ -173,7 +181,7 @@ async def test_stream_supports_range_206(db, monkeypatch):
         await s.commit()
         vid = row.id
 
-    async def fake_settings(session):
+    async def fake_settings(session, bucket=None):
         return SimpleNamespace(bucket="videos"), 1
 
     async def fake_call(settings, op, **kwargs):
@@ -193,6 +201,44 @@ async def test_stream_supports_range_206(db, monkeypatch):
     assert resp.headers["content-range"] == "bytes 0-9/100"
     assert resp.headers["accept-ranges"] == "bytes"
     assert resp.media_type == "video/mp4"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_stream_redirects_to_presigned_url(db, monkeypatch):
+    """默认路径：307 到 S3 预签名 URL，浏览器直连避免容器内代理卡死。"""
+    import tools.s3_client as s3
+
+    class FakeClient:
+        def generate_presigned_url(self, op, Params=None, ExpiresIn=None):
+            assert op == "get_object"
+            assert Params == {"Bucket": "videos", "Key": "xhs/videos/n5/a.mp4"}
+            assert ExpiresIn == 3600
+            return "http://s3.example/videos/xhs/videos/n5/a.mp4?X-Amz-Signature=abc"
+
+    async def fake_settings(session, bucket=None):
+        return SimpleNamespace(bucket="videos"), 1
+
+    async def fake_get_client(settings, allow_ip_fallback=True):
+        return FakeClient()
+
+    monkeypatch.setenv("VIDEO_STREAM_MODE", "presign")
+    monkeypatch.setattr(videos.store, "video_settings", fake_settings)
+    monkeypatch.setattr(s3, "get_client", fake_get_client)
+
+    engine, Session = db
+    async with Session() as s:
+        row = VideoAsset(platform="xhs", content_id="n5",
+                         source_url="https://cdn/x.mp4", status="uploaded",
+                         object_key="xhs/videos/n5/a.mp4", bucket="videos")
+        s.add(row)
+        await s.commit()
+        vid = row.id
+
+    resp = await videos.stream_video(vid, _request("bytes=0-1023"))
+    assert resp.status_code == 307
+    assert "X-Amz-Signature=abc" in resp.headers["location"]
+    assert resp.headers["cache-control"] == "no-store"
     await engine.dispose()
 
 
@@ -222,3 +268,43 @@ async def test_enqueue_is_idempotent_and_self_heals(db):
         assert row.status == "pending" and row.retry_count == 0
         assert video_store.video_fields(row)["original_size_bytes"] is None
     await engine.dispose()
+
+
+def _req(host: str):
+    return SimpleNamespace(headers={"host": host})
+
+
+def _s3(endpoint: str):
+    from tools.s3_client import S3Settings
+    return S3Settings(endpoint=endpoint, access_key_id="GK1",
+                      secret_access_key="x" * 20, bucket="videos")
+
+
+def test_presign_picks_endpoint_by_request_host(monkeypatch):
+    """内网访客拿内网 S3 地址，外网访客拿公网地址（否则一边必然播不了）。"""
+    monkeypatch.delenv("S3_PRESIGN_FORCE", raising=False)
+    pub = _s3("http://www.joyeuse.cn:3900")
+    lan = _s3("http://192.168.10.38:3900")
+
+    assert videos.presign_settings_for(_req("192.168.10.38:18081"), pub, lan) is lan
+    assert videos.presign_settings_for(_req("127.0.0.1:18081"), pub, lan) is lan
+    assert videos.presign_settings_for(_req("www.joyeuse.cn:18081"), pub, lan) is pub
+    # 没有配置内网 endpoint 时永远用公网
+    assert videos.presign_settings_for(_req("192.168.10.38:18081"), pub, pub) is pub
+
+
+def test_presign_force_override(monkeypatch):
+    pub = _s3("http://www.joyeuse.cn:3900")
+    lan = _s3("http://192.168.10.38:3900")
+    monkeypatch.setenv("S3_PRESIGN_FORCE", "public")
+    assert videos.presign_settings_for(_req("192.168.1.5:18081"), pub, lan) is pub
+    monkeypatch.setenv("S3_PRESIGN_FORCE", "internal")
+    assert videos.presign_settings_for(_req("www.joyeuse.cn"), pub, lan) is lan
+
+
+def test_presign_rejects_container_name(monkeypatch):
+    """S3_INTERNAL_ENDPOINT 配成容器名时，浏览器解析不了，必须回退公网。"""
+    monkeypatch.delenv("S3_PRESIGN_FORCE", raising=False)
+    pub = _s3("http://www.joyeuse.cn:3900")
+    lan = _s3("http://dxflrs-garage:3900")   # 无点 = 容器名
+    assert videos.presign_settings_for(_req("192.168.10.38:18081"), pub, lan) is pub

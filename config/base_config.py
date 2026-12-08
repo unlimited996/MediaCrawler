@@ -71,6 +71,11 @@ PLATFORM = "xhs"  # Platform, xhs | dy | ks | bili | wb | tieba | zhihu
 # 开启后 API 走 webapi.rednote.com，cookie 域使用 .rednote.com
 XHS_INTERNATIONAL = False
 
+# 视频转储优先选 H.264 分档（浏览器原生可播 → 下载后 `-c copy` 零转码）。
+# 关掉则按清晰度优先取 originVideoKey 原片 / h265 档，画质更高，
+# 但每条都要重编码，NAS 上 CPU 会被打满（1440x2560 实测 8.5 核 / 1.7GB）。
+XHS_VIDEO_PREFER_H264 = True
+
 # 搜索关键词：**不设默认值**。搜索模式下为空会直接拒绝启动，
 # 避免出现"用户没填却默默用内置关键词抓取"的诡异行为。
 KEYWORDS = ""  # Keyword search configuration, separated by English commas
@@ -272,6 +277,25 @@ LIBRARY_API_PREFIX = _env_str("LIBRARY_API_PREFIX", "/library/api")
 GATEWAY_ENABLED = _env_bool("GATEWAY_ENABLED", True)
 # 跨服务调用/代理的超时（秒）
 SERVICE_CALL_TIMEOUT = _env_float("SERVICE_CALL_TIMEOUT", 30)
+
+# ---------------------------------------------------------------------------
+# PDF 导出（导出勾选数据 / 数据文件）
+#
+# PDF 必须由浏览器内核（Playwright/Chromium）渲染，而精简版 library 镜像不装
+# Playwright。为避免「library 部署后 PDF 直接不可用」，library 会把排版好的
+# HTML 转给 crawler 服务渲染（crawler 镜像含浏览器）。
+#
+#   auto   : 默认。本进程有 Playwright 就本地渲染，否则委托 crawler；
+#            两者都没有时接口返回 503 + 可执行指引，并支持 CSV/JSON 降级。
+#   local  : 只本地渲染（不委托；本机没装 Playwright 就不可用）。
+#   remote : 只委托 crawler（本机即使装了 Playwright 也不用）。
+#   off    : 关闭 PDF 导出，只保留 CSV/JSON。
+PDF_EXPORT_BACKEND = _env_str("PDF_EXPORT_BACKEND", "auto")
+# 远程渲染超时（秒）。渲染本身含图片下载 + 浏览器打印，慢机器上 1~2 分钟正常，
+# 不能用网关那个 30s 的通用超时。
+PDF_EXPORT_REMOTE_TIMEOUT = _env_float("PDF_EXPORT_REMOTE_TIMEOUT", 240)
+# 能力探测（crawler 是否可达）的缓存时间（秒），避免每次导出都探一次健康检查
+PDF_EXPORT_PROBE_TTL = _env_float("PDF_EXPORT_PROBE_TTL", 10)
 # 同时执行的定时任务上限。抓取是单子进程模型，默认 1 最稳
 SCHEDULER_MAX_CONCURRENCY = _env_int("SCHEDULER_MAX_CONCURRENCY", 1)
 # 调度循环粒度（秒）：每个 tick 检查哪些任务到点

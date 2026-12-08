@@ -35,6 +35,7 @@ import config
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools import crawl_trace
 
 if TYPE_CHECKING:
     from proxy.proxy_ip_pool import ProxyIpPool
@@ -81,14 +82,26 @@ class BilibiliClient(AbstractApiClient, ProxyRefreshMixin):
         # Check if proxy has expired before each request
         await self._refresh_proxy_if_expired()
 
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # 请求级追踪：端点/状态/耗时/重试序号，异常路径同样留痕
+        async with crawl_trace.request_span("bili", method, url,
+                                            proxy=crawl_trace.mask_proxy(self.proxy)) as span:
+            async with make_async_client(proxy=self.proxy) as client:
+                response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            span.set(status=response.status_code, size=len(response.content or b""))
         try:
             data: Dict = response.json()
         except json.JSONDecodeError:
             utils.logger.error(f"[BilibiliClient.request] Failed to decode JSON from response. status_code: {response.status_code}, response_text: {response.text}")
             raise DataFetchError(f"Failed to decode JSON, content: {response.text}")
         if data.get("code") != 0:
+            code = str(data.get("code"))
+            crawl_trace.event("biz_error", endpoint=crawl_trace.normalize_endpoint(url),
+                              code=code,
+                              msg=crawl_trace.scrub_text(data.get("message", ""), 160))
+            # B 站风控码：-352 风控校验、-412 请求被拦截、-509 超出限制
+            if code in {"-352", "-412", "-509"}:
+                crawl_trace.risk_hit("biz_block", endpoint=url,
+                                     status=response.status_code, code=code)
             raise DataFetchError(data.get("message", "unkonw error"))
         else:
             return data.get("data", {})

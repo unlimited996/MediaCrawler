@@ -9,7 +9,7 @@
     GET    /videos/{id}            查询详情
     DELETE /videos/{id}            删除记录（连同 S3 对象）
     POST   /videos/run             批量处理待转储记录（后台）
-    GET    /videos/{id}/stream     代理播放（支持 Range / 206，进度条可拖动）
+    GET    /videos/{id}/stream     播放（默认 307 → S3 预签名 URL，Range/206 由 S3 直出）
 
 所有返回都带 ``original_size_bytes``（源片真实大小，转码前）与
 ``stored_size_bytes``（S3 对象大小），页面展示用前者。
@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
@@ -67,6 +69,23 @@ def _out(row: VideoAsset) -> Dict[str, Any]:
     data = store.video_fields(row)
     data["object_url"] = (library_api(f"videos/{row.id}/stream")
                           if row.object_key else None)
+    # 前端「执行记录」要用：排队/处理中显示已耗时，完成显示总耗时
+    elapsed = None
+    try:
+        from datetime import datetime, timezone
+
+        created = row.created_at
+        if created is not None:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            end = row.uploaded_at or datetime.now(timezone.utc)
+            if end.tzinfo is None:
+                end = end.replace(tzinfo=timezone.utc)
+            elapsed = max(0.0, (end - created).total_seconds())
+    except Exception:
+        elapsed = None
+    data["elapsed_sec"] = elapsed
+    data["running"] = row.status in ("uploading",)
     return data
 
 
@@ -93,10 +112,10 @@ async def create_video(payload: VideoCreate):
         )).scalar_one_or_none()
         if payload.run and row.status != "uploaded":
             try:
-                settings, _ = await store.video_settings(session)
+                settings, prefix = await store.video_target(session)
             except Exception as e:
                 raise HTTPException(status_code=503, detail=f"S3 存储不可用：{e}") from e
-            result = await store.archive_video(session, row, settings)
+            result = await store.archive_video(session, row, settings, prefix)
             if not result.get("ok"):
                 raise HTTPException(
                     status_code=502, detail=result.get("error") or "视频转储失败")
@@ -150,12 +169,132 @@ async def list_videos(
         await engine.dispose()
 
 
+@router.get("/{video_id}/logs")
+async def video_logs(video_id: int, limit: int = Query(200, ge=1, le=1000)):
+    """某条转储的过程日志（下载/归一化/上传/完成/失败/终止）。"""
+    return {"items": store.read_events(video_id, limit=limit)}
+
+
+@router.post("/{video_id}/cancel")
+async def cancel_video(video_id: int):
+    """终止一条转储。排队中的直接取消；处理中的会中断协程。"""
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        result = await store.cancel_video(session, video_id)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "终止失败")
+        return result
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
+@router.post("/cancel-pending")
+async def cancel_pending():
+    """把所有排队中/处理中的转储全部终止。"""
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        return await store.cancel_pending(session)
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
+@router.get("/diag/s3")
+async def diag_s3():
+    """探测对象存储连通性（内网 / 公网 endpoint 各测一次 head_bucket）。
+
+    排查「上传卡住」的入口：内网 endpoint 若在此处就报错/超时，说明容器
+    根本连不上，上传每次都要先失败再回退公网。放在 `/{video_id}` 之前定义，
+    否则会被当成 video_id 解析。
+    """
+    import time as _time
+
+    from tools.s3_client import call as s3_call
+
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        try:
+            public, _ = await store.video_settings(session)
+        except Exception as e:
+            raise HTTPException(status_code=503, detail=f"S3 配置不可用：{e}") from e
+        internal = public
+        internal_cfg_error = None
+        try:
+            internal, _ = await store.video_settings(session, internal=True)
+        except Exception as e:
+            internal_cfg_error = str(e)[:200]
+
+        probes = []
+        for name, st in (("internal", internal), ("public", public)):
+            item = {"name": name, "endpoint": st.endpoint,
+                    "fast_fail": bool(getattr(st, "fast_fail", False))}
+            t0 = _time.monotonic()
+            try:
+                await s3_call(st, "head_bucket", Bucket=st.bucket)
+                item["ok"] = True
+            except Exception as e:
+                item["ok"] = False
+                item["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+            item["ms"] = int((_time.monotonic() - t0) * 1000)
+            probes.append(item)
+
+        result = {
+            "bucket": public.bucket,
+            "same_endpoint": internal.endpoint == public.endpoint,
+            "configured_internal": store.internal_endpoint() or "",
+            "probes": probes,
+        }
+        if internal_cfg_error:
+            result["internal_config_error"] = internal_cfg_error
+        return result
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
 @router.post("/run")
 async def run_batch(limit: int = Query(5, ge=1, le=50)):
     """立即跑一批待转储视频（后台，避免请求被大文件下载拖住）。"""
     started = _schedule_batch(limit=limit)
     return {"started": started,
             **({} if started else {"message": "批处理已在运行"})}
+
+
+class VideoBackfill(BaseModel):
+    story_id: int = Field(description="要补建视频转储的内容（story）ID")
+
+
+@router.post("/backfill")
+async def backfill_video(payload: VideoBackfill):
+    """按内容补建转储：用抓取时已存的直链（缺失时免登录重拉详情解析）。
+
+    存量视频帖抓取时没开转储开关，库里没有视频记录；这个入口让详情页
+    可以就地补齐，不必重新抓一遍帖子。
+    """
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        result = await store.backfill_story(session, payload.story_id)
+        if not result.get("ok"):
+            raise HTTPException(status_code=422, detail=result.get("error") or "登记失败")
+        row = (await session.execute(
+            select(VideoAsset).where(VideoAsset.id == result["id"])
+        )).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=500, detail="登记后读取记录失败")
+        _schedule_batch()
+        return _out(row)
+    finally:
+        await session.close()
+        await engine.dispose()
 
 
 @router.get("/{video_id}")
@@ -191,6 +330,9 @@ async def delete_video(video_id: int):
         await engine.dispose()
 
 
+# 预签名分流逻辑已抽到公共模块（图片代理共用）
+from api.lib.s3_presign import presign_settings_for  # noqa: E402
+
 @router.get("/{video_id}/stream")
 async def stream_video(video_id: int, request: Request):
     """代理 S3 视频对象，支持 Range / 206 —— <video> 拖动进度条的必要条件。"""
@@ -206,9 +348,45 @@ async def stream_video(video_id: int, request: Request):
         if row is None or not row.object_key:
             raise HTTPException(status_code=404, detail="视频尚未转储")
         try:
-            settings, _ = await store.video_settings(session)
+            settings, _ = await store.video_settings(session, bucket=row.bucket)
         except Exception as e:
             raise HTTPException(status_code=503, detail=f"S3 存储不可用：{e}") from e
+
+        # 默认让浏览器直连 S3：部分部署里 library 容器回源对象存储会被
+        # NAT 回流/大包限制卡住（实测 1KB 秒回、64KB 起 0 字节，播放器显示 0kb/s）。
+        # 307 保留 GET 与 Range 头，浏览器跟随重定向后由 S3 直接回 206。
+        # 设 VIDEO_STREAM_MODE=proxy 可退回容器内字节代理（签名不可用时自动兜底）。
+        if os.getenv("VIDEO_STREAM_MODE", "presign").strip().lower() != "proxy":
+            try:
+                from tools.s3_client import get_client
+
+                # 预签名地址要跟访问来源匹配：内网访问用内网 S3 地址，
+                # 外网访问用公网地址（否则内网走 NAT 回流，浏览器连不上）
+                sign_settings = settings
+                try:
+                    internal_settings, _ = await store.video_settings(
+                        session, bucket=row.bucket, internal=True)
+                    sign_settings = presign_settings_for(
+                        request, settings, internal_settings)
+                except Exception as e:
+                    logging.getLogger(__name__).debug(
+                        "[videos] 内网 endpoint 不可用，按公网签名：%s", e)
+
+                client = await get_client(sign_settings)
+                play_url = await asyncio.to_thread(
+                    lambda: client.generate_presigned_url(
+                        "get_object",
+                        Params={"Bucket": sign_settings.bucket, "Key": row.object_key},
+                        ExpiresIn=3600,
+                    )
+                )
+                # 不缓存重定向，否则浏览器可能复用已过期的签名 URL
+                return RedirectResponse(
+                    url=play_url, status_code=307,
+                    headers={"Cache-Control": "no-store"})
+            except Exception as e:
+                logging.getLogger(__name__).warning(
+                    "[videos] 预签名失败，回退容器内代理：%s", e)
 
         kwargs: Dict[str, Any] = {"Bucket": settings.bucket, "Key": row.object_key}
         range_header = request.headers.get("range")

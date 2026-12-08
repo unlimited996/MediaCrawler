@@ -33,6 +33,18 @@ from tools.cst import cst_now
 LIVE_LOG_PATH = Path(__file__).resolve().parents[2] / "logs" / "scheduler_live.jsonl"
 
 
+def _log_at(raw: str) -> Optional[str]:
+    """从 [QRCODE_*] 日志行里取 at 时间戳（形如 "2026-11-07 09:46:18"）。"""
+    import json
+
+    try:
+        obj = json.loads(raw)
+        at = str(obj.get("at") or "")
+        return at or None
+    except Exception:
+        return None
+
+
 class CrawlerManager:
     """Crawler process manager
 
@@ -328,13 +340,38 @@ class CrawlerManager:
             return False
 
         # Build command line arguments
-        cmd = self._build_command(config)
+        try:
+            cmd = self._build_command(config)
+        except ValueError as e:
+            # 平台不支持（如 t66y）这类配置错误：落一条日志 + 明确错因，
+            # 让路由返回 400 而不是 500，也不要把错误甩进子进程。
+            entry = self._create_log_entry(str(e), "error")
+            await self._push_log(entry)
+            self.status = "error"
+            self.last_error = str(e)
+            return {"mode": "error", "message": str(e)}
 
         # Log start information
         entry = self._create_log_entry(f"Starting crawler: {' '.join(cmd)}", "info")
         await self._push_log(entry)
 
         try:
+            # 手动「详情」抓取是用户明确指定要抓这几篇帖子，视频帖顺带把视频转储到
+            # S3 才是符合直觉的行为：原来这里不注入开关，视频帖只会落文字+封面，
+            # 详情页永远没有视频。列表/搜索/创作者模式按配置默认值走，避免批量拉片。
+            crawler_env = {**os.environ, "PYTHONUNBUFFERED": "1",
+                           # 手动抓取没有 run 记录，但仍要能按平台/来源检索 trace
+                           "MC_PLATFORM": str(config.platform.value),
+                           "MC_TRIGGER": "manual",
+                           "MC_RUN_ID": "",
+                           "MC_TASK_ID": "",
+                           "MC_TRACE_PROC": "child"}
+            try:
+                if str(getattr(config.crawler_type, "value", "")) == "detail":
+                    crawler_env.setdefault("ENABLE_VIDEO_BACKUP", "1")
+            except Exception:
+                pass
+
             # Start subprocess
             self.process = subprocess.Popen(
                 cmd,
@@ -344,7 +381,7 @@ class CrawlerManager:
                 encoding='utf-8',
                 bufsize=1,
                 cwd=str(self._project_root),
-                env={**os.environ, "PYTHONUNBUFFERED": "1"}
+                env=crawler_env
             )
 
             self.status = "running"
@@ -542,7 +579,11 @@ class CrawlerManager:
         return live if self._qr_fresh(live) else None
 
     def _qrcode_from_live_log(self) -> Optional[Dict[str, Any]]:
-        """从 worker 实时日志（JSONL，每行含 at/msg）里取最近一条 [QRCODE]。"""
+        """从 worker 实时日志（JSONL，每行含 at/msg）里取最近一条二维码。
+
+        若比二维码更新的 [QRCODE_CLEAR] 哨兵存在（登录页关闭 / 登录成功 / 抓取已登录），
+        则返回 None，让右下角扫码浮窗收起，避免过期二维码一直弹。
+        """
         import json
 
         if not LIVE_LOG_PATH.exists():
@@ -553,30 +594,45 @@ class CrawlerManager:
         except Exception:
             return None
 
+        last_qr: Optional[Dict[str, Any]] = None
+        last_clear_at: Optional[str] = None
         for raw in reversed(lines):
-            if "[QRCODE]" not in raw:
+            # 清除哨兵：记录其时间戳（日志里 at 形如 "2026-11-07 09:46:18"）
+            if last_clear_at is None and "[QRCODE_CLEAR]" in raw:
+                last_clear_at = _log_at(raw)
+                if last_qr is not None:
+                    break
                 continue
-            msg, at = raw, ""
-            try:
-                obj = json.loads(raw)
-                msg, at = str(obj.get("msg") or ""), str(obj.get("at") or "")
-            except Exception:
-                pass
-            idx = msg.find("[QRCODE]")
-            if idx < 0:
-                continue
-            image = msg[idx + len("[QRCODE]"):].strip()
-            if not image.startswith("data:image"):
-                continue
-            # 日志里的 at 形如 "2026-11-07 09:46:18"（无时区），补上 CST
-            try:
-                from tools.cst import CST
-                dt = datetime.strptime(at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
-                at_iso = dt.isoformat()
-            except Exception:
-                at_iso = cst_now().isoformat()
-            return {"image": image, "at": at_iso}
-        return None
+            # 二维码行：兼容 [QRCODE]（抓取扫码 / 原版登录页）与 [QRCODE_LOGIN]
+            if last_qr is None and "[QRCODE]" in raw and "[QRCODE_CLEAR]" not in raw:
+                marker = "[QRCODE_LOGIN]" if "[QRCODE_LOGIN]" in raw else "[QRCODE]"
+                msg, at = raw, ""
+                try:
+                    obj = json.loads(raw)
+                    msg, at = str(obj.get("msg") or ""), str(obj.get("at") or "")
+                except Exception:
+                    pass
+                idx = msg.find(marker)
+                if idx < 0:
+                    continue
+                image = msg[idx + len(marker):].strip()
+                if not image.startswith("data:image"):
+                    continue
+                try:
+                    from tools.cst import CST
+                    dt = datetime.strptime(at, "%Y-%m-%d %H:%M:%S").replace(tzinfo=CST)
+                    at_iso = dt.isoformat()
+                except Exception:
+                    at_iso = cst_now().isoformat()
+                last_qr = {"image": image, "at": at_iso}
+                if last_clear_at is not None:
+                    break
+        if not last_qr:
+            return None
+        # 有比二维码更新的清除哨兵 → 视为已清除
+        if last_clear_at and last_qr["at"] <= last_clear_at:
+            return None
+        return last_qr
 
     async def _get_pool_cookie(self, platform: str) -> Optional[str]:
         """从账号池取该平台的活跃登录态（解密后的 cookie 串）。
@@ -649,6 +705,15 @@ class CrawlerManager:
         """
         import sys
 
+        # 兜底防线：t66y 没有 main.py 平台实现，构造出 `--platform t66y` 只会在
+        # 子进程里被 typer 拒掉（退出码 1，日志还看不出所以然）。路由层已拦，
+        # 这里再拦一次，防止队列/内部调用绕过 HTTP 校验。
+        from constant.platforms import is_t66y
+
+        if is_t66y(getattr(config.platform, "value", str(config.platform))):
+            raise ValueError(
+                "t66y（草榴社区）不走 main.py，请用 /t66y/cdp/crawl 或定时任务触发")
+
         cmd = [sys.executable, "main.py"]
 
         cmd.extend(["--platform", config.platform.value])
@@ -699,6 +764,9 @@ class CrawlerManager:
                     if line:
                         # 二维码行：logging 会给每行加时间戳前缀，所以用包含匹配；
                         # base64 很长，不进日志列表，单独存
+                        if "[QRCODE_CLEAR]" in line:
+                            self.qr_code = None
+                            continue
                         qr_idx = line.find("[QRCODE]")
                         if qr_idx >= 0:
                             self.qr_code = {
@@ -719,6 +787,9 @@ class CrawlerManager:
                     for line in remaining.strip().split('\n'):
                         line = line.strip()
                         if not line:
+                            continue
+                        if "[QRCODE_CLEAR]" in line:
+                            self.qr_code = None
                             continue
                         qr_idx = line.find("[QRCODE]")
                         if qr_idx >= 0:

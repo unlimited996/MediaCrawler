@@ -12,7 +12,8 @@ MIN_INTERVAL_SEC = 60          # 1 分钟
 MAX_INTERVAL_SEC = 2592000     # 30 天
 
 #: 任务维度：profile=关注的用户 / note=关注的帖子 / account=扫码登录用户（点赞·收藏图文帖）
-TaskType = Literal["profile", "note", "account"]
+#:              board=按板块抓取（草榴社區：target 是逗号分隔的板块 fid 列表）
+TaskType = Literal["profile", "note", "account", "board"]
 #: 账号维度可抓取的行为来源（网页端无「我评论过的笔记」列表接口，评论暂不可用）
 BehaviorLiteral = Literal["likes", "collects"]
 
@@ -53,6 +54,17 @@ class TaskOptions(BaseModel):
     max_notes: Optional[int] = Field(default=None, ge=1, le=10000)
     #: 抓取模式（顶层 mode 列才是主来源，这里仅兼容存进 options 的情况）
     mode: Optional[str] = None
+    # ---- 草榴社區（t66y）专属 ----
+    #: 本轮最多抓多少个板块（0/None=不限；task_type=board 时限制的是分组内的板块数）
+    max_categories: Optional[int] = Field(default=None, ge=0, le=200)
+    #: 每个板块本轮最多抓多少条帖子（0/None=不限）
+    max_items: Optional[int] = Field(default=None, ge=0, le=5000)
+    #: 每个板块最多翻几页列表
+    max_board_pages: Optional[int] = Field(default=None, ge=1, le=50)
+    #: 只抓列表层（不进详情页，速度快很多）
+    list_only: bool = False
+    #: 抓完导出 JSON 到该路径
+    export: Optional[str] = None
 
 
 class ScheduledTaskCreate(BaseModel):

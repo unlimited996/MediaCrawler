@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
   CalendarClock, Loader2, Play, Plus, RefreshCw, Square, Trash2, X,
@@ -102,6 +102,21 @@ const DIMENSION_META: Record<TaskDimension, { label: string; icon: typeof UserRo
   author: { label: '关注用户', icon: UserRound },
   note: { label: '关注帖子', icon: FileText },
   account: { label: '登录用户', icon: ScanFace },
+  board: { label: '按板块抓取', icon: ListTree },
+}
+
+/** 未知维度的兜底元信息。
+ *
+ * 为什么要兜底：维度是**后端写进库里的字符串**（scheduled_task.dimension），
+ * 前端一旦新增维度而库里已有旧数据（或库里出现脏数据），直接查表会拿到
+ * undefined，再取 `.icon` 就抛 TypeError → 整个 ErrorBoundary 崩掉，
+ * 定时任务页整页打不开（2026-12-01 生产实测：dimension='board' 的任务
+ * 让 /#/tasks 整页白屏）。所以这里对未知维度统一返回兜底项，绝不抛错。 */
+const DIMENSION_FALLBACK = { label: '其他', icon: ListTree } as const
+
+function dimensionMeta(dim: string): { label: string; icon: typeof UserRound } {
+  return (DIMENSION_META as Record<string, { label: string; icon: typeof UserRound }>)[dim]
+    || DIMENSION_FALLBACK
 }
 
 function dimensionOf(task: ScheduledTask): TaskDimension {
@@ -234,8 +249,17 @@ export function ScheduledTasksView() {
   const setOpt = (key: string, value: unknown) =>
     setForm((f) => ({ ...f, options: { ...f.options, [key]: value } as ScheduledTaskPayload['options'] }))
 
+  // 草榴社区只有「板块」这一种抓法，选平台时自动切过去，避免生成错误命令
+  useEffect(() => {
+    if (form.platform === 't66y' && form.task_type !== 'board') {
+      setForm((f) => ({ ...f, task_type: 'board' }))
+    }
+  }, [form.platform])
+
   const targetPlaceholder = useMemo(
-    () => (form.task_type === 'profile' ? t('field.targetProfileHint') : t('field.targetNoteHint')),
+    () => (form.task_type === 'board'
+      ? t('field.targetBoardHint')
+      : form.task_type === 'profile' ? t('field.targetProfileHint') : t('field.targetNoteHint')),
     [form.task_type, t]
   )
 
@@ -347,7 +371,7 @@ export function ScheduledTasksView() {
             <div className="grid grid-cols-3 gap-2">
               {(['profile', 'note', 'account'] as TaskType[]).map((tt) => {
                 const dim: TaskDimension = tt === 'profile' ? 'author' : tt === 'account' ? 'account' : 'note'
-                const Icon = DIMENSION_META[dim].icon
+                const Icon = dimensionMeta(dim).icon
                 return (
                   <button key={tt} onClick={() => setForm({ ...form, task_type: tt })}
                     className={`rounded-md border px-2.5 py-1.5 text-left text-[11px] font-mono transition-all ${
@@ -362,6 +386,19 @@ export function ScheduledTasksView() {
                   </button>
                 )
               })}
+              {form.platform === 't66y' && (
+                <button onClick={() => setForm({ ...form, task_type: 'board' })}
+                  className={`rounded-md border px-2.5 py-1.5 text-left text-[11px] font-mono transition-all ${
+                    form.task_type === 'board'
+                      ? 'border-cyber-neon-purple/60 bg-cyber-neon-purple/10 text-cyber-text-primary'
+                      : 'border-cyber-border-subtle text-cyber-text-muted hover:border-cyber-border-DEFAULT'
+                  }`}>
+                  <span className="flex items-center gap-1">
+                    <ListTree className="w-3 h-3" />
+                    {t('field.typeBoard')}
+                  </span>
+                </button>
+              )}
             </div>
             {form.task_type === 'account' && (
               <p className="text-[10px] text-cyber-text-muted">{t('field.typeAccountHint')}</p>
@@ -459,7 +496,7 @@ export function ScheduledTasksView() {
             </div>
           )}
 
-          {form.task_type === 'profile' && (
+          {(form.task_type === 'profile' || form.task_type === 'board') && (
             <div className="space-y-1">
               <Label className="text-[11px] text-cyber-text-secondary font-mono">{t('field.mode')}</Label>
               <div className="grid grid-cols-2 gap-2">
@@ -656,7 +693,7 @@ export function ScheduledTasksView() {
             const meta = task.last_status ? runStatusMeta(task.last_status as RunStatus, t) : null
             const running = task.status === 'running'
             const dim = dimensionOf(task)
-            const DimIcon = DIMENSION_META[dim].icon
+            const DimIcon = dimensionMeta(dim).icon
             return (
               <div key={task.id}
                 className={`rounded-lg glass-panel border p-3 transition-all ${running ? 'border-cyber-neon-cyan/40' : 'border-cyber-border-subtle hover:border-cyber-border-DEFAULT'}`}>
@@ -665,7 +702,7 @@ export function ScheduledTasksView() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-xs font-mono font-semibold text-cyber-text-primary truncate">{task.name}</span>
                       <Badge variant="outline" className="text-[9px] font-mono border-cyber-neon-purple/40 text-cyber-neon-purple">
-                        <DimIcon className="w-2.5 h-2.5 mr-0.5" />{DIMENSION_META[dim].label}
+                        <DimIcon className="w-2.5 h-2.5 mr-0.5" />{dimensionMeta(dim).label}
                       </Badge>
                       {dim === 'author' && task.mode === 'incremental' && (
                         <Badge variant="outline" className="text-[9px] font-mono border-cyber-border-subtle text-cyber-text-muted">增量</Badge>

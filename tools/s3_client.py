@@ -28,12 +28,19 @@ class S3Settings:
     region: str = "garage"
     bucket: str = "photos"
     addressing_style: str = "path"
+    #: 快速失败 + 直连：给「内网 endpoint」这类可能不通的地址用。
+    #: 1) 连不上立刻抛（2s connect + 1 次重试），由调用方回退公网，
+    #:    否则 10s × 5 次会把一个 8MB 分片拖到 50s，几十个分片就是几十分钟。
+    #: 2) **不走 http_proxy**：botocore 默认会读 HTTP(S)_PROXY 环境变量，
+    #:    内网地址被送去代理后代理连不到、挂 20s 才回 502（实测 20.5s），
+    #:    2s 的连接超时根本轮不到生效。这是「上传卡住」最隐蔽的一层。
+    fast_fail: bool = False
 
     @property
     def cache_key(self) -> str:
         return "|".join([self.endpoint, self.access_key_id,
                          self.secret_access_key[:8], self.region,
-                         self.addressing_style])
+                         self.addressing_style, "f" if self.fast_fail else ""])
 
 
 #: client 缓存：key = S3Settings.cache_key。线程内复用，避免反复建 session。
@@ -69,9 +76,15 @@ def _make_client(settings: S3Settings, endpoint: Optional[str] = None):
         config=Config(
             signature_version="s3v4",
             s3={"addressing_style": settings.addressing_style or "path"},
-            connect_timeout=10,
+            connect_timeout=2 if settings.fast_fail else 10,
             read_timeout=180,
-            retries={"max_attempts": 2, "mode": "standard"},
+            # 弱网/回流链路偶发断连，退避重试放到 5 次（正常请求不会触发重试）；
+            # fast_fail 场景只试 1 次，连不上立刻交给调用方回退公网
+            retries={"max_attempts": 1 if settings.fast_fail else 5,
+                     "mode": "standard"},
+            # fast_fail = 内网直连：必须绕开 HTTP(S)_PROXY，
+            # 否则请求被送进代理，代理连不到内网会挂 20s 才报 502
+            proxies={} if settings.fast_fail else None,
         ),
     )
 
@@ -148,21 +161,54 @@ async def test_connection(settings: S3Settings) -> Dict[str, Any]:
             return {"ok": False, "error": f"{type(e2).__name__}: {e2 or e1}"}
 
 
+def internal_settings_for(settings: S3Settings):
+    """返回「内网直连」版 settings；未配置或与公网相同则返回 None。
+
+    统一给图片/视频上传用：内网 endpoint 必须 fast_fail（2s connect + 1 次
+    重试 + proxies={} 绕开 http_proxy），否则请求会被送进代理、挂 20s 才
+    回 502，长连接一断就把上传拖死。
+    """
+    import os
+    from dataclasses import replace
+
+    ep = os.getenv("S3_INTERNAL_ENDPOINT", "").strip().rstrip("/")
+    if not ep or ep == settings.endpoint:
+        return None
+    return replace(settings, endpoint=ep, fast_fail=True)
+
+
 async def upload_file(settings: S3Settings, local_path: str, key: str,
                       content_type: Optional[str] = None) -> Dict[str, Any]:
-    """上传本地文件。返回 {etag, size}。
+    """上传本地文件（超过 8MB 自动走 multipart 分片）。返回 {etag, size}。
 
-    直接读字节走 put_object：备份的文件以图片/视频为主，单文件远小于
-    分片阈值（大文件场景以后要升级再换 multipart），少一套代码路径。
+    以前是「整个文件读进内存 + 单次 put_object」：96MB 视频除了多占 96MB 内存，
+    还会在 NAT 回流/弱网链路上被对端掐断长连接
+    （ConnectionClosedError: Connection was closed before we received a valid
+    response）。改用 boto3 upload_file：8MB 分片、每片独立重试，
+    峰值内存只占一个分片。
     """
     import os
 
+    from boto3.s3.transfer import TransferConfig
+
     size = os.path.getsize(local_path)
-    with open(local_path, "rb") as f:
-        data = f.read()
-    resp = await call(settings, "put_object", Bucket=settings.bucket, Key=key,
-                      Body=data, ContentType=content_type or _guess_type(key))
-    return {"etag": (resp.get("ETag") or "").strip('"'), "size": size}
+    client = await get_client(settings)
+    transfer = TransferConfig(
+        multipart_threshold=8 * 1024 * 1024,
+        multipart_chunksize=8 * 1024 * 1024,
+        max_concurrency=2,
+        use_threads=True,
+    )
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(
+        None,
+        lambda: client.upload_file(
+            local_path, settings.bucket, key,
+            ExtraArgs={"ContentType": content_type or _guess_type(key)},
+            Config=transfer,
+        ),
+    )
+    return {"etag": "", "size": size}
 
 
 async def upload_bytes(settings: S3Settings, data: bytes, key: str,

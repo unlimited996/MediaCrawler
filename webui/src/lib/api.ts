@@ -2,6 +2,29 @@ import axios from 'axios'
 import type { QueueList, QueueAddPayload } from '@/types/crawler'
 import type { ScheduledTask, ScheduledTaskRun, SchedulerStatus,
               ScheduledTaskPayload, SchedulerDimensions } from '@/types/scheduler'
+import type { T66yBoard, T66yCheckpoint, T66yComment, T66yCrawlStatus, T66yImage,
+              T66yLogRow, T66yOverview, T66yThreadDetail, T66yThreadRow } from '@/types/t66y'
+import type { T66yCdpCategory, T66yCdpCateGroup, T66yCdpCrawlStatus, T66yCdpDeleted,
+              T66yCdpGroup, T66yCdpItem, T66yCdpOverview } from '@/types/t66yCdp'
+
+/** 草榴导出：完整结构化记录 */
+export interface T66yExportRecord extends T66yThreadRow {
+  content_text?: string | null
+  magnet_links?: string[]
+  image_urls?: string[]
+  image_status?: Record<string, string>
+  comments?: T66yComment[]
+  images?: T66yImage[]
+}
+
+export interface T66yExportPayload {
+  generated_at: string
+  source: string
+  total: number
+  records: T66yExportRecord[]
+  checkpoints: T66yCheckpoint[]
+  logs: T66yLogRow[]
+}
 
 const api = axios.create({
   // 2026-11-04 服务拆分为 crawler / data 两个独立应用后，URL 第一段就是服务名：
@@ -201,9 +224,35 @@ export interface ExportPdfResult {
   download_url: string
 }
 
+/** 当前部署能导出什么：PDF 由谁渲染、不可用时该怎么改 */
+export interface ExportCapabilities {
+  role: string
+  mode: string
+  pdf: {
+    available: boolean
+    backend: 'local' | 'remote' | 'none'
+    render_service: string | null
+    message: string
+  }
+  formats: string[]
+  fallback_formats: string[]
+}
+
+export interface ExportTableResult {
+  success: boolean
+  name: string
+  format: 'csv' | 'json'
+  size: number
+  record_count: number
+  comment_count: number
+  download_url: string
+}
+
 export const exportApi = {
   exportPdf: (payload: { file_path: string; limit?: number; embed_images?: boolean }) =>
     api.post<ExportPdfResult>('/export/pdf', payload),
+  /** 能力探测：PDF 是否可用、由本地还是 crawler 渲染、失败原因 */
+  capabilities: () => api.get<ExportCapabilities>('/export/capabilities'),
   getDownloadUrl: (name: string) => `/library/api/export/download/${name}`,
 }
 
@@ -397,6 +446,9 @@ export const storyApi = {
   exportSelected: (ids: number[], embed_images = true) =>
     api.post<{ success: boolean; name: string; size: number; record_count: number; download_url: string }>(
       '/export/stories', { ids, embed_images }),
+  /** 按勾选的 ID 导出 CSV / JSON（不依赖浏览器，PDF 不可用时的兜底） */
+  exportSelectedTable: (ids: number[], format: 'csv' | 'json' = 'csv') =>
+    api.post<ExportTableResult>('/export/stories/table', { ids, format }),
 }
 
 export const accountsApi = {
@@ -548,7 +600,7 @@ export interface S3BackupItem {
   source_url: string | null
   mime_type: string | null
   size_bytes: number | null
-  status: 'pending' | 'uploading' | 'uploaded' | 'failed' | 'orphaned'
+  status: 'pending' | 'uploading' | 'uploaded' | 'failed' | 'cancelled' | 'orphaned'
   retry_count: number
   max_retries: number
   next_retry_at: string | null
@@ -592,6 +644,10 @@ export interface VideoAssetRow {
   object_url: string | null
   last_error: string | null
   uploaded_at: string | null
+  /** 已耗时（秒）：排队/处理中为至今，完成为总耗时 */
+  elapsed_sec?: number | null
+  /** 是否正在处理（用于前端区分「处理中」与其他状态） */
+  running?: boolean
 }
 
 export interface VideoCreatePayload {
@@ -615,6 +671,34 @@ export const videoApi = {
     api.delete<{ success: boolean; object_deleted: boolean | null }>(`/videos/${id}`),
   run: (limit = 5) =>
     api.post<{ started: boolean }>('/videos/run', {}, { params: { limit } }),
+  /** 存量视频帖补建转储：用抓取时已存的直链登记，再后台下载转码上传 */
+  backfill: (storyId: number) =>
+    api.post<VideoAssetRow>('/videos/backfill', { story_id: storyId }),
+  /** 某条转储的过程日志 */
+  logs: (id: number, limit = 200) =>
+    api.get<{ items: { at: string; id: number; msg: string }[] }>(
+      `/videos/${id}/logs`, { params: { limit } }),
+  /** 终止单条转储（排队中/处理中都可以） */
+  cancel: (id: number) =>
+    api.post<{ ok: boolean; id: number; status: string }>(`/videos/${id}/cancel`),
+  /** 全部终止 */
+  cancelAll: () =>
+    api.post<{ ok: boolean; cancelled: number }>('/videos/cancel-pending'),
+  /** 探测对象存储连通性（内网 / 公网 endpoint 各一次 head_bucket） */
+  diag: () =>
+    api.get<{
+      bucket: string
+      same_endpoint: boolean
+      configured_internal: string
+      probes: {
+        name: 'internal' | 'public'
+        endpoint: string
+        fast_fail: boolean
+        ok: boolean
+        ms: number
+        error?: string
+      }[]
+    }>('/videos/diag/s3'),
 }
 
 export const s3BackupApi = {
@@ -713,4 +797,120 @@ export const emojiAssetsApi = {
                linked_rows: number; objects_deleted: number }>(
       '/emoji-assets/detect', payload),
   remove: (id: number) => api.delete<{ ok: boolean; id: number }>(`/emoji-assets/${id}`),
+}
+
+// ---------------------------------------------------------------------------
+// 草榴社區（PHPWind 论坛）增量爬虫
+// ---------------------------------------------------------------------------
+export const t66yApi = {
+  /** 总览：帖子/评论/图片/磁力/待代理图片统计 + 断点 + 抓取状态 */
+  overview: () => api.get<T66yOverview>('/t66y/overview'),
+  /** 板块列表（带各自的增量断点） */
+  boards: () => api.get<{ boards: T66yBoard[]; total: number }>('/t66y/boards'),
+  /** 帖子列表 */
+  threads: (params: {
+    board_fid?: number
+    keyword?: string
+    has_magnet?: boolean
+    page?: number
+    size?: number
+  } = {}) => api.get<{
+    total: number
+    page: number
+    size: number
+    items: T66yThreadRow[]
+  }>('/t66y/threads', { params }),
+  /** 帖子详情：正文 / 磁力 / 图片状态 / 评论列表 */
+  thread: (tid: number) => api.get<T66yThreadDetail>(`/t66y/threads/${tid}`),
+  /** 增量断点列表 */
+  checkpoints: () => api.get<{ checkpoints: T66yCheckpoint[] }>('/t66y/checkpoints'),
+  /** 抓取日志：失败原因 / 重复帖子 / 跳过原因 */
+  logs: (params: {
+    level?: string
+    event?: string
+    board_fid?: number
+    tid?: number
+    limit?: number
+  } = {}) => api.get<{ logs: T66yLogRow[] }>('/t66y/logs', { params }),
+  /** 触发一次增量抓取（子进程执行） */
+  startCrawl: (params: {
+    boards?: string
+    max_board_pages?: number
+    max_threads?: number
+    max_thread_pages?: number
+    enable_comments?: boolean
+    download_images?: boolean
+  } = {}) => api.post<{ status: string; pid: number; cmd: string; log_file: string }>(
+    '/t66y/crawl', {}, { params }),
+  /** 抓取进程状态 */
+  crawlStatus: () => api.get<T66yCrawlStatus>('/t66y/crawl/status'),
+  /** 抓取进程实时输出 */
+  crawlLog: (limit = 200) => api.get<{ lines: string[] }>('/t66y/crawl/log', { params: { limit } }),
+  /** 导出完整结构化记录 */
+  exportRecords: (limit?: number) => api.get<T66yExportPayload>('/t66y/export', { params: { limit } }),
+}
+
+/**
+ * 草榴社區 CDP 浏览器抓取结果。
+ * 与上面的 t66yApi（HTTP 直连增量爬虫）是两条独立链路，数据落在 t66y_cdp_* 表。
+ */
+export const t66yCdpApi = {
+  /** 总览：条目数 / 分类数 / 最近抓取时间 */
+  overview: () => api.get<T66yCdpOverview>('/t66y/cdp/overview'),
+  /** 分类列表（站点原始分类） */
+  categories: () => api.get<{ categories: T66yCdpCategory[]; total: number }>(
+    '/t66y/cdp/categories'),
+  /** 按分类分组聚合 */
+  groups: () => api.get<{ groups: T66yCdpGroup[]; total: number }>('/t66y/cdp/groups'),
+  /** 按首页栏目分组（cateid）聚合 —— 与站点原版首页结构一致 */
+  cateGroups: () => api.get<{ groups: T66yCdpCateGroup[]; total: number }>(
+    '/t66y/cdp/cate-groups'),
+  /** 已删除帖子（黑名单） */
+  deleted: () => api.get<{ items: T66yCdpDeleted[]; total: number }>('/t66y/cdp/deleted'),
+  /** 删除一条帖子（删条目 + 记黑名单，后续抓取不再收录该 id） */
+  deleteItem: (id: number) => api.delete<{ deleted: boolean; item_key: string; title: string }>(
+    `/t66y/cdp/items/${id}`),
+  /** 条目列表（分类筛选 / 关键词 / 时间范围 / 排序 / 分页） */
+  items: (params: {
+    category_fid?: number
+    cate_id?: number
+    keyword?: string
+    author?: string
+    tags?: string
+    tag_match?: 'any' | 'all'
+    start_time?: string
+    end_time?: string
+    sort?: string
+    page?: number
+    size?: number
+  } = {}) => api.get<{
+    total: number
+    page: number
+    size: number
+    items: T66yCdpItem[]
+  }>('/t66y/cdp/items', { params }),
+  /** 条目详情（完整正文） */
+  item: (id: number) => api.get<T66yCdpItem>(`/t66y/cdp/items/${id}`),
+  /**
+   * 把磁链交给**系统 BT 下载器**处理。
+   * 不用 `<a href="magnet:...">`：那会让**浏览器**接管 magnet 协议，
+   * 实测会弹出夸克浏览器，而不是 BT 下载器。
+   */
+  openMagnet: (magnet: string) => api.post<{ ok: boolean; downloader: string; detail: string }>(
+    '/t66y/cdp/magnet', { magnet }),
+  /** 当前探测到的 BT 下载器 */
+  downloaders: () => api.get<{ downloaders: { name: string; exe: string; available: boolean }[] }>(
+    '/t66y/cdp/downloaders'),
+  /** 触发一次抓取（委托定时任务，节奏/范围由任务配置决定） */
+  startCrawl: () => api.post<{
+    status: string
+    run_id?: number | null
+    task_id?: number
+    message?: string
+    log_file?: string
+  }>('/t66y/cdp/crawl'),
+  /** 抓取进程状态 */
+  crawlStatus: () => api.get<T66yCdpCrawlStatus>('/t66y/cdp/crawl/status'),
+  /** 抓取进程实时输出 */
+  crawlLog: (limit = 200) => api.get<{ lines: string[] }>('/t66y/cdp/crawl/log', { params: { limit } }),
 }

@@ -1,9 +1,9 @@
 // 定时拉取任务相关类型（与后端 api/schemas/scheduler.py 对应）
 import type { LiveStats } from './crawler'
 
-export type TaskType = 'profile' | 'note' | 'account'
-/** 任务维度：author=关注的用户 / note=关注的帖子 / account=扫码登录用户 */
-export type TaskDimension = 'author' | 'note' | 'account'
+export type TaskType = 'profile' | 'note' | 'account' | 'board'
+/** 任务维度：author=关注的用户 / note=关注的帖子 / account=扫码登录用户 / board=按板块抓取（草榴社區） */
+export type TaskDimension = 'author' | 'note' | 'account' | 'board'
 /** 账号维度可抓取的行为来源（网页端无「评论过的帖」列表接口） */
 export type BehaviorSource = 'likes' | 'collects'
 export type TaskMode = 'full' | 'incremental'

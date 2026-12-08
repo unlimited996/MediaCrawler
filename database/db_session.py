@@ -22,6 +22,10 @@ from sqlalchemy.orm import sessionmaker
 from contextlib import asynccontextmanager
 from urllib.parse import quote
 from .models import Base
+# 草榴论坛域的表（帖子/评论/图片/断点/日志）也注册到同一个 Base 上，
+# 这样 create_tables() 会一并建出来，不需要额外的迁移脚本。
+from . import models_t66y  # noqa: F401
+from . import models_t66y_cdp  # noqa: F401
 import config
 from config.db_config import mysql_db_config, sqlite_db_config, postgres_db_config
 
@@ -114,6 +118,11 @@ def get_async_engine(db_type: str = None):
         # 防止 scheduler tick 报 asyncpg.ConnectionDoesNotExistError。
         pool_pre_ping=True,
         pool_recycle=1800,
+        # SQLite 写锁等待：默认 5s 太短 —— 详情补采可能**多进程并行**
+        # （HTTP 通道 + CDP 通道各跑一个），写同一份 sqlite 库会撞锁。
+        # 撞锁报 "database is locked" 会让这一批条目白跑（断点仍在、下轮重试，
+        # 但白跑一轮）。给 60s 让并发写串行化即可（写事务本身都是毫秒级 UPDATE）。
+        **({"connect_args": {"timeout": 60}} if db_type == "sqlite" else {}),
     )
     _engines[db_type] = engine
     return engine

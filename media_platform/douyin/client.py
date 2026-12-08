@@ -29,6 +29,7 @@ from playwright.async_api import BrowserContext
 from base.base_crawler import AbstractApiClient
 from proxy.proxy_mixin import ProxyRefreshMixin
 from tools import utils
+from tools import crawl_trace
 from tools.httpx_util import make_async_client
 from var import request_keyword_var
 
@@ -137,11 +138,19 @@ class DouYinClient(AbstractApiClient, ProxyRefreshMixin):
         # Check whether the proxy has expired before each request
         await self._refresh_proxy_if_expired()
 
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # 请求级追踪：端点/状态/耗时/重试序号，异常路径同样留痕
+        async with crawl_trace.request_span("dy", method, url,
+                                            proxy=crawl_trace.mask_proxy(self.proxy)) as span:
+            async with make_async_client(proxy=self.proxy) as client:
+                response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            span.set(status=response.status_code, size=len(response.content or b""))
         try:
             if response.text == "" or response.text == "blocked":
                 utils.logger.error(f"request params incrr, response.text: {response.text}")
+                # 空响应/blocked 是抖音最常见的软风控表现（HTTP 仍是 200）
+                crawl_trace.risk_hit("blocked", endpoint=url,
+                                     status=response.status_code,
+                                     body=crawl_trace.scrub_text(response.text, 40))
                 raise Exception("account blocked")
             return response.json()
         except Exception as e:

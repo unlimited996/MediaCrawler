@@ -42,6 +42,7 @@ from tenacity import (
     wait_fixed,
 )
 from tools import anti_risk
+from tools import crawl_trace
 from tools.httpx_util import make_async_client
 
 import config
@@ -176,10 +177,18 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
 
         # return response.text
         return_response = kwargs.pop("return_response", False)
-        async with make_async_client(proxy=self.proxy) as client:
-            response = await client.request(method, url, timeout=self.timeout, **kwargs)
+        # 请求级追踪：每个真实 HTTP 调用落一条 http 记录（端点/状态/耗时/重试序号），
+        # 异常路径也会记下来。见 tools/crawl_trace.py。
+        async with crawl_trace.request_span("xhs", method, url,
+                                            proxy=crawl_trace.mask_proxy(self.proxy)) as span:
+            async with make_async_client(proxy=self.proxy) as client:
+                response = await client.request(method, url, timeout=self.timeout, **kwargs)
+            span.set(status=response.status_code,
+                     size=len(response.content or b""))
 
         if response.status_code in {401, 403, 429}:
+            crawl_trace.risk_hit("http_block", endpoint=url,
+                                 status=response.status_code)
             raise PlatformAccessError(
                 f"XHS request blocked with HTTP {response.status_code}"
             )
@@ -192,6 +201,8 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             # 头可能缺失（部分 461/471 响应不带），取不到就别再抛 KeyError
             verify_type = response.headers.get("Verifytype", "")
             verify_uuid = response.headers.get("Verifyuuid", "")
+            crawl_trace.risk_hit("captcha", endpoint=url, status=response.status_code,
+                                 verify_type=verify_type, verify_uuid=verify_uuid)
             msg = f"CAPTCHA appeared, request failed, Verifytype: {verify_type}, Verifyuuid: {verify_uuid}, Response: {response}"
             utils.logger.error(msg)
             raise CaptchaError(msg)
@@ -209,6 +220,15 @@ class XiaoHongShuClient(AbstractApiClient, ProxyRefreshMixin):
             if response_data is not None and response_data.get("code") is not None
             else ""
         )
+        # 业务码异常（HTTP 200 但 code != 0）单独留痕：风控/限流/笔记异常
+        # 大量情况下 HTTP 是 200，只看 status_code 会漏掉。
+        if response_code and response_code not in ("0", "None"):
+            crawl_trace.event(
+                "biz_error",
+                endpoint=crawl_trace.normalize_endpoint(url),
+                code=response_code,
+                msg=crawl_trace.scrub_text((response_data or {}).get("msg") or "", 160),
+            )
         if response_code == str(self.IP_ERROR_CODE):
             raise IPBlockError(self.IP_ERROR_STR)
         if response_code == str(self.SECURITY_LIMIT_CODE):

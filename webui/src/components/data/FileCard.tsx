@@ -13,6 +13,10 @@ interface FileCardProps {
   file: DataFile
   /** 删除成功后回调，用于刷新文件列表 */
   onDeleted?: () => void
+  /** 当前部署能否渲染 PDF（false 时置灰按钮，避免用户点了才看到 503） */
+  pdfAvailable?: boolean
+  /** PDF 不可用时的原因/建议（作为按钮 tooltip） */
+  pdfHint?: string
 }
 
 const fileIcons: Record<string, typeof FileJson> = {
@@ -54,7 +58,7 @@ const fileStyles: Record<string, { icon: string; tile: string; badge: string }> 
 
 const ghostBtn = 'h-7 px-2 font-mono text-[11px] text-cyber-text-secondary hover:bg-cyber-bg-tertiary'
 
-export function FileCard({ file, onDeleted }: FileCardProps) {
+export function FileCard({ file, onDeleted, pdfAvailable = true, pdfHint }: FileCardProps) {
   const { t } = useTranslation('data')
   const [previewOpen, setPreviewOpen] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -110,7 +114,14 @@ export function FileCard({ file, onDeleted }: FileCardProps) {
       window.open(exportApi.getDownloadUrl(data.name), '_blank')
     } catch (err: any) {
       const detail = err?.response?.data?.detail || err?.message || ''
-      toast.error(`${t('file.exportFailed')}${detail ? ': ' + detail : ''}`)
+      // 503 = 当前部署没有 PDF 渲染后端；此时原始 JSON/CSV 仍可用「提取」下载
+      if (err?.response?.status === 503) {
+        toast.error(`${t('file.exportUnavailable')}${detail ? '：' + detail : ''}`, {
+          duration: 8000,
+        })
+      } else {
+        toast.error(`${t('file.exportFailed')}${detail ? ': ' + detail : ''}`)
+      }
     } finally {
       setExporting(false)
     }
@@ -157,8 +168,8 @@ export function FileCard({ file, onDeleted }: FileCardProps) {
                 size="sm"
                 className={`${ghostBtn} text-cyber-neon-purple hover:bg-cyber-neon-purple/10`}
                 onClick={handleExportPdf}
-                disabled={exporting}
-                title={t('file.exportPdf')}
+                disabled={exporting || !pdfAvailable}
+                title={pdfAvailable ? t('file.exportPdf') : (pdfHint || t('file.exportUnavailable'))}
               >
                 {exporting ? (
                   <Loader2 className="mr-1 h-3 w-3 animate-spin" />

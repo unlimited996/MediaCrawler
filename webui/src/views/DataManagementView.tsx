@@ -5,7 +5,7 @@ import {
   Search, FileDown, Loader2, Users, X, List, LayoutGrid,
   Heart, MessageSquare, Tag as TagIcon, Eye, Trash2, CheckCircle2,
 } from 'lucide-react'
-import { storyApi } from '@/lib/api'
+import { storyApi, exportApi } from '@/lib/api'
 import type { StoryRow } from '@/lib/api'
 import type { RouteState } from '@/lib/useHashRoute'
 import { Button } from '@/components/ui/button'
@@ -424,13 +424,49 @@ export function DataManagementView({
     })
   }
 
+  // 能力探测：PDF 在当前部署是否可用（不可用时置灰按钮并给出原因）。
+  // 未知（加载中/请求失败）时按「可用」处理，避免把按钮误锁死。
+  const capsQ = useQuery({
+    queryKey: ['exportCapabilities'],
+    queryFn: async () => (await exportApi.capabilities()).data,
+    staleTime: 30_000,
+  })
+  const pdfAvailable = capsQ.data?.pdf.available ?? true
+  const pdfHint = capsQ.data?.pdf.message || t('manage.exportSelected')
+
+  /** CSV / JSON 导出：不依赖浏览器，任何镜像都可用 */
+  const tableM = useMutation({
+    mutationFn: (format: 'csv' | 'json') => storyApi.exportSelectedTable([...selected], format),
+    onSuccess: (res) => {
+      toast.success(
+        `${t('manage.exportTableOk', { format: res.data.format.toUpperCase() })}` +
+        `（${res.data.record_count} ${t('manage.items')}）`
+      )
+      window.open(res.data.download_url, '_blank')
+    },
+    onError: (e: any) => {
+      const detail = e?.response?.data?.detail || e?.message || ''
+      toast.error(`${t('manage.exportFail')}: ${detail}`)
+    },
+  })
+
   const exportM = useMutation({
     mutationFn: () => storyApi.exportSelected([...selected], true),
     onSuccess: (res) => {
       toast.success(`${t('manage.exportOk')}（${res.data.record_count} ${t('manage.items')}）`)
       window.open(res.data.download_url, '_blank')
     },
-    onError: (e: any) => toast.error(`${t('manage.exportFail')}: ${e?.message || ''}`),
+    onError: (e: any) => {
+      const detail = e?.response?.data?.detail || e?.message || ''
+      // 503 = 当前部署没有 PDF 渲染后端（精简版 library 且连不到 crawler）。
+      // 与其把用户卡在报错上，不如自动改用 CSV 导出，并说明原因。
+      if (e?.response?.status === 503) {
+        toast.warning(t('manage.exportFallback', { reason: detail }))
+        tableM.mutate('csv')
+        return
+      }
+      toast.error(`${t('manage.exportFail')}: ${detail}`)
+    },
   })
 
   const deleteM = useMutation({
@@ -819,9 +855,19 @@ export function DataManagementView({
               {t('manage.clear')}
             </Button>
           )}
+          {/* PDF 不可用时给一个可见提示，避免用户以为按钮坏了 */}
+          {!pdfAvailable && (
+            <span
+              className="hidden max-w-[200px] truncate text-[11px] text-cyber-neon-yellow md:inline"
+              title={pdfHint}
+            >
+              {t('manage.pdfUnavailableShort')}
+            </span>
+          )}
           <Button
             variant="outline" size="sm" className="h-8 font-mono"
-            disabled={selected.size === 0 || exportM.isPending}
+            disabled={selected.size === 0 || exportM.isPending || !pdfAvailable}
+            title={pdfAvailable ? t('manage.exportSelected') : pdfHint}
             onClick={() => exportM.mutate()}
           >
             {exportM.isPending ? (
@@ -830,6 +876,28 @@ export function DataManagementView({
               <FileDown className="w-3.5 h-3.5 mr-1" />
             )}
             {t('manage.exportSelected')}
+          </Button>
+          {/* PDF 不可用（精简镜像 + 无 crawler）时的兜底：CSV / JSON 任何镜像都能导 */}
+          <Button
+            variant="ghost" size="sm" className="h-8 font-mono"
+            disabled={selected.size === 0 || tableM.isPending}
+            title={t('manage.exportSelectedCsv')}
+            onClick={() => tableM.mutate('csv')}
+          >
+            {tableM.isPending && tableM.variables === 'csv' ? (
+              <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
+            ) : (
+              <FileDown className="w-3.5 h-3.5 mr-1" />
+            )}
+            CSV
+          </Button>
+          <Button
+            variant="ghost" size="sm" className="h-8 font-mono"
+            disabled={selected.size === 0 || tableM.isPending}
+            title={t('manage.exportSelectedJson')}
+            onClick={() => tableM.mutate('json')}
+          >
+            {t('manage.exportSelectedJson')}
           </Button>
           <Button
             variant="outline" size="sm"

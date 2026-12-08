@@ -128,6 +128,10 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
 
 # -----------------------------------------------------------------------------
 # Stage 3：library 的 Python 依赖（内容库 + 网关 + 前端）
+#
+# 注意：library 不装 Playwright，但 PDF 导出仍然可用 —— 渲染会委托给
+# crawler 服务（见 api/services/pdf_export.py，接口 /crawler/api/internal/export/*）。
+# 因此这张镜像只在「连不到 crawler」时才降级为 CSV/JSON 导出。
 # -----------------------------------------------------------------------------
 FROM base-runtime AS runtime
 
@@ -259,6 +263,8 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
             /etc/apt/sources.list 2>/dev/null || true; \
     fi \
     && apt-get update && apt-get install -y --no-install-recommends ffmpeg \
+    && (apt-get install -y --no-install-recommends i965-va-driver mesa-va-drivers \
+        || echo "[library] VAAPI 驱动不可用，跳过（继续用软编码）") \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
               /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
@@ -280,6 +286,32 @@ RUN mkdir -p /app/data /app/browser_data /app/database /app/logs /app/deploy \
 
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
+
+# -----------------------------------------------------------------------------
+# Stage 6：草榴社區 CDP 抓取用的 Playwright（library 镜像）
+#
+# 为什么 library 也要装：t66y 的 CDP 抓取链路（media_platform/t66y）由
+# **library 进程里的定时任务**执行（build_crawler_command 走
+# tools/t66y_cdp_cli），它 import playwright.async_api —— 缺这个包
+# 子进程会直接 ImportError 秒退。crawler 镜像本来就有（requirements-crawler.txt），
+# 这里只给 library 补上。
+#
+# 浏览器内核：playwright install --with-deps chromium 会连同系统库一起装齐
+# （与 crawler-runtime 阶段用同一条命令，避免两套依赖清单漂移）。
+# 不装内核时，CDP 模式连不上本机已开远程调试的浏览器 —— 自启降级路径会失效。
+# 用 PLAYWRIGHT_BROWSERS_PATH 固定到 /ms-playwright，避免落到 /root。
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ARG PIP_INDEX_URL=
+ARG PLAYWRIGHT_BROWSER=chromium
+ARG PLAYWRIGHT_DOWNLOAD_HOST=
+RUN PIP_ARGS="--no-cache-dir --retries 10 --timeout 120"; \
+    if [ -n "$PIP_INDEX_URL" ]; then PIP_ARGS="$PIP_ARGS -i $PIP_INDEX_URL"; fi; \
+    pip install $PIP_ARGS "playwright>=1.61.0" \
+    && if [ -n "$PLAYWRIGHT_DOWNLOAD_HOST" ]; then export PLAYWRIGHT_DOWNLOAD_HOST; fi; \
+    playwright install --with-deps "${PLAYWRIGHT_BROWSER}" \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
+              /usr/share/doc/* /usr/share/man/* /usr/share/info/* /root/.cache /tmp/*
 
 FROM browser-runtime AS app-browser
 
@@ -320,6 +352,10 @@ CMD ["uvicorn", "api.crawler_app:app", "--host", "0.0.0.0", "--port", "8001", \
 #
 #   对外路径 /library/api/**；同时把 /crawler/** 按服务名转发给 crawler 服务。
 #   这是**对外唯一入口**（浏览器只访问它），也是体积最小的镜像。
+#
+#   PDF 导出不在这张镜像里渲染：/library/api/export/pdf 会把排版好的 HTML
+#   （或勾选的 story ID）转给 crawler 侧的 /crawler/api/internal/export/*。
+#   所以「library + crawler」是完整功能组合；只有 library 时导出会自动降级到 CSV/JSON。
 # -----------------------------------------------------------------------------
 FROM app-library AS library
 

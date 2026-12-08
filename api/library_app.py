@@ -28,7 +28,7 @@ from .routers import (accounts_router, app_config_router, config_router,
                       data_router, discover_router, env_router, export_router,
                       life_router, media_router, recipe_router, s3_backup_router,
                       scheduler_router, stance_tags_router, story_router,
-                      videos_router, websocket_router)
+                      t66y_router, t66y_cdp_router, videos_router, websocket_router)
 from .routers.internal import router as internal_router
 from .services import boot_tasks, discovery
 from .static_mounts import mount_webui
@@ -70,6 +70,9 @@ app.include_router(media_router, prefix=API_PREFIX)
 app.include_router(app_config_router, prefix=API_PREFIX)
 app.include_router(life_router, prefix=API_PREFIX)
 app.include_router(internal_router, prefix=API_PREFIX)
+# 草榴社區（PHPWind 论坛）增量爬虫数据接口（内容库服务）
+app.include_router(t66y_router, prefix=API_PREFIX)
+app.include_router(t66y_cdp_router, prefix=API_PREFIX)
 
 # ---- 管理类接口（配置 / 定时任务 / 账号池）----
 # 这三块都是**数据库 + 共享 logs 目录**驱动，不依赖爬虫进程：
@@ -135,7 +138,9 @@ async def _on_startup() -> None:
     boot_tasks.start_stance_backfill()
     boot_tasks.start_stance_library()
     boot_tasks.start_s3_backup()
+    boot_tasks.start_video_batch()
     boot_tasks.start_recipe_boot()
+    boot_tasks.start_t66y_boot()
     # 实时日志桥：tail 共享的 logs/scheduler_live.jsonl 并广播给 WS 客户端。
     # 不启动的话前端连上 /library/api/ws/logs 只会收到历史补发、没有实时日志。
     try:

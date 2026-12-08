@@ -336,6 +336,12 @@ async def _enqueue_missing(session, limit: int = 500) -> int:
             content_id, story_id = str(m.target_id), m.target_id
         elif m.target_type == "comment" and m.target_id in comment_map:
             platform, content_id, story_id = comment_map[m.target_id]
+        elif m.target_type == "t66y":
+            # 草榴正文图：platform/content_id 直接来自 target_type/target_id
+            # （target_id = t66y_cdp_item.item_key），没有 story/comment 概念。
+            platform = "t66y"
+            content_id = str(m.target_id)
+            story_id = None
         else:
             continue
         row = MediaBackup(
@@ -376,6 +382,8 @@ _PLATFORM_REFERER = {
     "wb": "https://weibo.com/",
     "tieba": "https://tieba.baidu.com/",
     "zhihu": "https://www.zhihu.com/",
+    # 草榴：正文图走 CDN（image.acg.lol 等），带站点 Referer 更稳
+    "t66y": "https://can.tcp.pp.ua/",
 }
 
 
@@ -399,6 +407,58 @@ async def _fetch_remote(url: str, platform: str) -> bytes:
     return resp.content
 
 
+async def _upload_with_fallback(settings, *, local_path: str = "",
+                                data: Optional[bytes] = None,
+                                key: str = "", mime: str = "") -> Dict[str, Any]:
+    """上传优先走内网 endpoint；只有连接类错误才回退公网。
+
+    图片备份历史上大量 ``ConnectionClosedError`` 都发生在公网 endpoint：
+    容器访问自家公网域名走 NAT 回流，大包/长连接被掐断。内网 endpoint
+    配上以后直连稳定；没配或真不通时必须在 2s 内失败并回退，不能让
+    ``connect_timeout=10 × retries=5`` 把每张图拖几十秒。
+    """
+    from tools import utils
+    from tools.s3_client import (
+        _is_connection_error, head_object, internal_settings_for,
+        upload_bytes, upload_file,
+    )
+
+    candidates = []
+    internal = internal_settings_for(settings)
+    if internal is not None:
+        candidates.append(internal)
+    candidates.append(settings)  # 公网兜底
+
+    last_error: Optional[Exception] = None
+    for idx, st in enumerate(candidates):
+        try:
+            if local_path:
+                result = await upload_file(st, local_path, key, mime)
+            else:
+                if data is None:
+                    raise RuntimeError("无内容可上传")
+                result = await upload_bytes(st, data, key, mime)
+            size = int(result["size"])
+
+            # 上传后校验：对象必须存在且大小一致（用同一 endpoint 校验）
+            head = await head_object(st, key)
+            if head is None:
+                raise RuntimeError("上传后 head_object 查无此对象")
+            if head.get("ContentLength") is not None and int(head["ContentLength"]) != size:
+                raise RuntimeError(
+                    f"大小不一致：本地 {size} / 远端 {head['ContentLength']}")
+            return result
+        except Exception as e:
+            last_error = e
+            if idx < len(candidates) - 1 and _is_connection_error(e):
+                utils.logger.warning(
+                    "[media_backup] 内网上传失败，回退公网：%s: %s",
+                    type(e).__name__, str(e)[:160])
+                continue
+            raise
+    raise last_error  # pragma: no cover
+
+
 async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
     """备份单条媒体：**入库前先按内容校验**，命中已入库对象就只引用不上传。
 
@@ -413,7 +473,7 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
     同一 checksum 的处理用进程内锁串行，避免并发批次各自上传同一张图。
     """
     from tools import content_store as cs
-    from tools.s3_client import head_object, upload_bytes, upload_file
+    # 上传统一走 _upload_with_fallback（内网直连 + 公网回退）
 
     media = (await session.execute(
         select(MediaAttachment).where(MediaAttachment.id == row.media_id)
@@ -470,21 +530,10 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
             key = cs.canonical_object_key(
                 checksum, row.media_type or "image", row.mime_type)
             row.object_key = key
-            if local_path:
-                result = await upload_file(settings, local_path, key, row.mime_type)
-            else:
-                if data is None:
-                    raise RuntimeError("无内容可上传")
-                result = await upload_bytes(settings, data, key, row.mime_type)
-            size = result["size"]
-
-            # 上传后校验：对象必须存在且大小一致
-            head = await head_object(settings, key)
-            if head is None:
-                raise RuntimeError("上传后 head_object 查无此对象")
-            if head.get("ContentLength") is not None and int(head["ContentLength"]) != int(size):
-                raise RuntimeError(
-                    f"大小不一致：本地 {size} / 远端 {head.get('ContentLength')}")
+            result = await _upload_with_fallback(
+                settings, local_path=local_path, data=data,
+                key=key, mime=row.mime_type or "")
+            size = int(result["size"])
 
         row.status = "uploaded"
         row.size_bytes = size
@@ -615,28 +664,64 @@ async def run_backup_batch(limit: int = _BATCH_LIMIT,
         return stats
 
 
-async def retry_failed(ids: Optional[List[int]] = None) -> int:
-    """把 failed（或指定）条目重置为 pending 立即重跑。返回重置条数。"""
+async def retry_failed(ids: Optional[List[int]] = None):
+    """重试 failed 条目：先按 S3 事实自愈，剩下的才重置为 pending 重跑。
+
+    线上出现过「记录标 failed 但对象其实已上传成功」（上传完成后写库那一步
+    因连接抖动失败），盲目重置会重复下载已失效的 CDN 链接、再次 403。
+    这里先用 object_key 做 head_object 校验：
+      - 对象在（且大小一致）→ 直接转 uploaded，零下载零重传；
+      - 对象不在 / 尺寸不符 → 重置 pending，后台重新下载上传。
+    返回 dict {reset, healed, missing, total}（历史 int 调用方见下方兼容）。
+    """
     from config.db_config import resolve_config_db_type
     from database.db_session import get_async_engine
     from sqlalchemy.ext.asyncio import AsyncSession
 
     engine = get_async_engine(resolve_config_db_type())
     if engine is None:
-        return 0
+        return {"reset": 0, "healed": 0, "missing": 0, "total": 0}
     try:
+        from tools.s3_client import head_object
+
         async with AsyncSession(engine, expire_on_commit=False) as session:
+            cfg = await active_settings(session)
+            settings = cfg["settings"] if cfg else None
             q = select(MediaBackup).where(MediaBackup.status == "failed")
             if ids:
                 q = select(MediaBackup).where(MediaBackup.id.in_(ids))
             rows = (await session.execute(q)).scalars().all()
+
+            healed = reset = missing = 0
             for r in rows:
+                obj = None
+                if settings is not None and r.object_key:
+                    try:
+                        obj = await head_object(settings, r.object_key)
+                    except Exception:
+                        obj = None
+                if obj is not None:
+                    # 对象已在 S3，直接收敛状态；大小不符时才当缺失重传
+                    remote = obj.get("ContentLength")
+                    if (remote is None or not r.size_bytes
+                            or int(remote) == int(r.size_bytes)):
+                        r.status = "uploaded"
+                        r.uploaded_at = _now()
+                        r.last_error = None
+                        r.next_retry_at = None
+                        if remote is not None:
+                            r.size_bytes = int(remote)
+                        healed += 1
+                        continue
                 r.status = "pending"
                 r.retry_count = 0
                 r.next_retry_at = None
                 r.last_error = None
+                reset += 1
+                missing += 1
             await session.commit()
-            return len(rows)
+            return {"reset": reset, "healed": healed,
+                    "missing": missing, "total": len(rows)}
     finally:
         await engine.dispose()
 

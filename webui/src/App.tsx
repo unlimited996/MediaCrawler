@@ -13,8 +13,10 @@ import { DataManagementView } from '@/views/DataManagementView'
 import { ScheduledTasksView } from '@/views/ScheduledTasksView'
 import { StanceTagsView } from '@/views/StanceTagsView'
 import { S3BackupView } from '@/views/S3BackupView'
+import { VideoTasksView } from '@/views/VideoTasksView'
 import { ConfigAdminView } from '@/views/ConfigAdminView'
 import { GuestView } from '@/views/GuestView'
+import { T66yCdpView } from '@/views/T66yCdpView'
 import { DataExplorer } from '@/components/data/DataExplorer'
 import { ImageViewerProvider } from '@/components/data/platform/ImageViewer'
 import { useHashRoute } from '@/lib/useHashRoute'
@@ -99,6 +101,10 @@ function App() {
             <StanceTagsView />
           ) : view === 'backup' ? (
             <S3BackupView />
+          ) : view === 'videos' ? (
+            <VideoTasksView />
+          ) : view === 't66y-cdp' ? (
+            <T66yCdpView />
           ) : view === 'config' ? (
             <ConfigAdminView />
           ) : view === 'guest' ? (

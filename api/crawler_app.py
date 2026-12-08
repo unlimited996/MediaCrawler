@@ -23,7 +23,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import config
 from .routers import (accounts_router, captcha_session_router, config_router,
                       crawler_router, env_router, login_session_router,
-                      scheduler_router, websocket_router)
+                      pdf_render_router, scheduler_router, websocket_router)
 from .services import boot_tasks, discovery
 
 #: 服务名（也是 URL 前缀）和 API 前缀
@@ -57,6 +57,9 @@ app.include_router(env_router, prefix=API_PREFIX)
 app.include_router(login_session_router, prefix=API_PREFIX)
 # 抓取任务命中安全验证时，把验证页推到 WebUI（跨进程共享文件中转）
 app.include_router(captcha_session_router, prefix=API_PREFIX)
+# PDF 渲染内部接口：library 精简镜像没有浏览器内核，会把排版好的 HTML
+# （或勾选的 story ID）转给本服务渲染，见 api/services/pdf_export.py
+app.include_router(pdf_render_router, prefix=API_PREFIX)
 
 
 @app.get(f"{SERVICE_PREFIX}/health", tags=["health"])

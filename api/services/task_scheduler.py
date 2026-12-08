@@ -258,6 +258,8 @@ DIMENSION_BY_TASK_TYPE = {
     "profile": "author",
     "note": "note",
     "account": "account",
+    # 草榴社區：按板块抓取（target 是逗号分隔的板块 fid 列表）
+    "board": "board",
 }
 
 
@@ -907,6 +909,32 @@ class TaskScheduler:
                     # 并绑定 run_id（见 api/services/live_stats.py）。
                     _on_log(f"[MC_RUN_BEGIN] run_id={run_id} task_id={task_id}", "info")
 
+                    # 结构化 run_start：把「抓什么/从哪来/落到哪」在本轮开始时就记全。
+                    # 任务后续被改名或改目标，也能从 trace 还原当时的输入。
+                    task_dict["run_id"] = run_id
+                    task_dict["task_id"] = task_id
+                    task_dict["trigger_type"] = trigger
+                    try:
+                        from tools import crawl_trace
+
+                        opts = dict(task_dict.get("options") or {})
+                        crawl_trace.event(
+                            "run_start",
+                            platform=str(task_dict.get("platform") or ""),
+                            trigger=trigger,
+                            task_name=str(task_dict.get("name") or "")[:64],
+                            target=str(task_dict.get("target") or "")[:200],
+                            task_type=str(task_dict.get("task_type") or ""),
+                            crawler_type=str(task_dict.get("crawler_type")
+                                             or task_dict.get("mode") or ""),
+                            storage=str(opts.get("save_option") or ""),
+                            login_type=str(opts.get("login_type") or ""),
+                            data_dir=str(getattr(config, "SAVE_DATA_PATH", "") or "data"),
+                            trace_file=crawl_trace.trace_file(),
+                        )
+                    except Exception:
+                        pass
+
                     # 同平台 + 同登录态串行：前面还有任务没跑完就排队等。
                     # 明确不做的事：不 kill、不 cancel、不停掉正在运行的任务 ——
                     # 那个任务跑完释放执行权后，排队的才会开跑（2026-10-29）。
@@ -974,6 +1002,26 @@ class TaskScheduler:
                           summary: Dict[str, Any], log_tail: List[str],
                           mark_task_error: bool = False) -> None:
         """收尾：写运行记录 + 任务状态 + 下次触发时间 + 历史裁剪。"""
+        # 结构化 run_end：与子进程写的 http / client_summary 用 run_id 对齐，
+        # 一句 jq 就能把「这轮发生了什么」拼出来（见 tools/crawl_trace.py）。
+        try:
+            from tools import crawl_trace
+
+            crawl_trace.event(
+                "run_end",
+                run_id=run_id,
+                task_id=task_id,
+                status=summary.get("status", "failed"),
+                duration_ms=summary.get("duration_ms"),
+                new=summary.get("new_count"),
+                updated=summary.get("updated_count"),
+                skipped=summary.get("skipped_count"),
+                attempts=summary.get("attempts"),
+                error=crawl_trace.scrub_text(summary.get("error") or "", 300),
+                trace_file=crawl_trace.trace_file(),
+            )
+        except Exception:
+            pass
         try:
             async with _session() as session:
                 if session is None:

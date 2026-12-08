@@ -110,6 +110,9 @@ services:
       POSTGRES_DB_USER: im
       POSTGRES_DB_PWD: ${MC_DB_PASSWORD:?请在群晖项目环境变量里设置 MC_DB_PASSWORD}
       POSTGRES_DB_NAME: imdb
+      # S3 备份循环跑在 library 进程：必须和 crawler 一样用内网 endpoint，
+      # 否则上传走公网域名 → 群晖 NAT 回流 → 大包 ConnectionClosedError。
+      S3_INTERNAL_ENDPOINT: http://192.168.10.38:3900
       # ---- 服务互联 ----
       NACOS_ENABLED: "0"
       # Nacos 就在本机内网；当前 NACOS_ENABLED=0 走静态互联、不产生连接，
@@ -126,6 +129,11 @@ services:
       CRAWLER_BASE_URL: http://crawler:8001
       LIBRARY_BASE_URL: http://library:8081
       GATEWAY_ENABLED: "1"
+      # ---- PDF 导出 ----
+      # library 镜像不含浏览器，PDF 渲染委托给 crawler（上面 CRAWLER_BASE_URL 必须可达）。
+      # auto = 本进程有 Playwright 就本地渲染，否则走远程；设 off 只保留 CSV/JSON。
+      PDF_EXPORT_BACKEND: "auto"
+      PDF_EXPORT_REMOTE_TIMEOUT: "240"
       # ---- 运行行为 ----
       SCHEDULER_ENABLED: "1"
       SCHEDULER_IN_API: "0"

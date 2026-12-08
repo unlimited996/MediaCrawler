@@ -5,6 +5,508 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-06] 修复：增量抓取「20 秒空跑」+ 空正文/磁力不补 + 连接泄漏
+
+现象：定时任务 #30 连接浏览器成功、发现 16 个分类，随后每个板块都打印
+「列表已翻完（断点标记），跳过」，20 秒内「正常」结束，`items_found=0`，
+一条数据都没入库；同时日志刷 `non-checked-in connection` 警告。
+
+根因：
+1. **增量沿用了全量续抓语义**：`--resume` 读到 `list_complete=1` 就整板 return。
+   而 `list_complete` 只是「这一轮翻到过末页/权限墙」的一次性结论，被当成
+   「以后都不用抓」的永久标记 —— 新帖永远在第 1 页，于是板块永久停更。
+   （此前把 `mode=incremental` 映射成 `--resume`，等于把它变成「只跑一次全量」。）
+2. **空正文/缺磁力只靠翻页补**：`enrich_missing_content()` 早已写好却没有任何调用点，
+   深页码的空正文帖子在增量（只扫 1 页）或全量（受 max_board_pages 限制）下都碰不到。
+3. **`_crawl_category` 的 session 逃逸**：`async with store.session() as db` 结束后
+   继续用 `db` 查游标，连接已归还却仍被使用 → GC 时刷警告并掐断连接。
+
+改动：
+- `start_page_for()`：增量模式**永远从第 1 页**开始；全量续抓才用 `last_page+1`。
+- 增量水位线：本页先批量查「已完整入库」（有正文 + `detail_scanned`），命中即跳过详情页，
+  **连续 N 条（默认 20）**判定增量到头并停止；不再写 `list_complete`。
+- `store.known_complete_keys()`：批量判定，避免逐条查库。
+- `start()` 每轮先 `enrich_missing_content(max_items=enrich_limit)`（CLI 默认 20），
+  专补「空正文 / 缺磁力标记」的历史条目，与翻页解耦。
+- CLI 新增 `--incremental` / `--enrich-limit`；调度器 `mode=incremental → --incremental`
+  （不再传 `--resume`），`full → 不加标记`。
+- 修 `_crawl_category` 的 session 逃逸（游标查询单独开 session）。
+- 统计新增 `items_skipped_known` / `items_enriched`。
+
+验证：
+- 新增 `tests/test_t66y_incremental_semantics.py` 6 例（起始页策略、增量/全量分流、
+  统计字段、CLI 默认值与互斥语义）；
+- `tests/test_scheduler_t66y_command.py` 增 3 例（`--incremental` 而非 `--resume`、
+  full 不带标记、`--enrich-limit` 透传）；
+- 相关用例 **67 例全绿**。
+
+## [2026-12-05] 修复：容器内 CDP 自启失败（无系统 Chrome）+ 移除「增量」独立页面
+
+现象：定时任务 #30 手动触发后，`ws://127.0.0.1:9223` 报 ECONNREFUSED，
+自动自启又报「未检测到 Chrome/Edge 浏览器」，整轮抓取中止。
+
+根因：`_self_launch()` 只用 `BrowserLauncher.detect_browser_paths()` 扫系统
+Chrome/Edge。容器镜像里没有 `/usr/bin/google-chrome`，浏览器内核是
+`playwright install chromium` 装的（`/root/.cache/ms-playwright/...`），于是必然失败；
+另外 `T66Y_CDP_HEADLESS` 默认 false，容器无 DISPLAY 时也起不来。
+
+改动：
+- `_resolve_browser_path()`：三级回退 —— 环境变量 `T66Y_CDP_BROWSER_PATH` /
+  `CDP_BROWSER_PATH` → 系统 Chrome/Edge → **Playwright 自带 Chromium**；
+  全部找不到时给出可执行的修复清单（含 `playwright install chromium` 与 CDP_HOST 方案）。
+- `_effective_headless()`：Linux 且无 `DISPLAY`/`WAYLAND_DISPLAY` 时强制 headless，
+  避免容器里启动即失败；显式 `T66Y_CDP_HEADLESS=true` 仍然优先。
+- 自启日志补 `来源/headless`，排查时能直接看出用的是哪个内核。
+- 移除「草榴社区 · 增量爬虫」独立页面（`T66yView` + 侧边栏入口 + 路由白名单）；
+  增量改为任务配置项：`scheduled_task.mode=incremental` → 追加 `--resume`
+  （从 `t66y_cdp_category.last_page` 断点续抓），`full` 则不加。
+- 定时任务表单：platform=t66y 时出现「按板块抓取」维度并自动切换，
+  目标提示改为「板块 fid 列表」，模式（增量/全量）与其他维度同处配置流程。
+
+验证：
+- 新增 `tests/test_t66y_cdp_browser_fallback.py` 7 例（env 优先 / 系统优先 /
+  Playwright 回退 / 错误清单 / headless 自适应）；
+- 容器内实测（crawler 镜像）：`SMOKE_OK` —— 拉起自带 Chromium、`/json/version`
+  取 WS、`connect_over_cdp` 成功；
+- 相关用例 60 例全绿，`tsc -b --noEmit` 与 `npm run build` 通过。
+
+## [2026-12-05] 修复：t66y 任务被塞进 main.py、日志不入控制台、按钮卡「抓取中」
+
+现象：定时任务子进程退出码 1，报错
+`typer._click.exceptions.BadParameter: Value error, 't66y' is not one of 'xhs', 'dy', ...`；
+系统控制台与任务日志都没有内容；草榴页「CDP 抓取」按钮一直转圈、其它任务不受影响。
+
+根因三条：
+1. **平台清单三处不一致**：`cmd_arg/arg.py::PlatformEnum` 没有 t66y（main.py 校验用），
+   `api/schemas/crawler.py::PlatformEnum` 有 t66y（接口用），调度器又有自己的 t66y 分支。
+   一旦 t66y 走到 `main.py --platform t66y` 就被 typer 拒掉，且错误信息完全看不出怎么修。
+2. **日志断链**：命令构造失败时 `_run_once` 直接返回，`log_tail` 为空、`on_log` 没被调用，
+   控制台与 `scheduled_task_run.log_json` 都拿不到任何内容。
+3. **状态双源**：`POST /t66y/cdp/crawl` 自己 spawn 子进程，状态只存在 API 进程内存，
+   日志只写独立文件 `logs/t66y_cdp_crawl_run.log`；与全局抓取状态、日志桥完全脱节。
+
+改动：
+- 新增 `constant/platforms.py` 作为唯一来源（`MAIN_PLATFORM_VALUES` / `T66Y_PLATFORM` /
+  `ALL_PLATFORM_VALUES`）；`cmd_arg` 与接口枚举由测试锁定不漂移。
+- `cmd_arg.parse_cmd`：解析前拦截 `--platform t66y`，直接给出「用 tools.t66y_cdp_cli
+  或定时任务」的可执行提示并退出码 2。
+- `POST /crawler/start` 与 `crawler_manager._build_command`：t66y 一律 400 / ValueError，
+  不再构造 main.py 命令；`start()` 捕获后落日志并返回明确原因。
+- `POST /t66y/cdp/crawl` 改为**委托定时任务**（`task_scheduler.enqueue_run`），
+  不再接受临时参数；`/crawl/status` 读 `scheduled_task_run`，`/crawl/log` 读共享日志桥
+  `logs/scheduler_live.jsonl` 并按任务过滤 → 控制台、任务日志、状态三者同源。
+- `profile_crawler._run_once`：命令/环境构造失败也写入 `on_log` 与 run.error，不再静默。
+- 前端 `T66yCdpView`：按钮固定文案「抓取」，去掉 spinner 与「抓取中…」；运行中仅 disabled，
+  结束（running→false）自动刷新列表；失败弹 toast。菜单与页面标题去掉 CDP 标识，
+  两个入口区分成「草榴·增量」（HTTP）与「草榴社区」（默认抓取）。
+
+验证：`tests/test_platform_registry.py`（5 例）+ `tests/test_t66y_cdp_delegate.py`（6 例）新增，
+连同既有 trace/平台/导出/S3 用例共 **51 例全绿**；`tsc -b --noEmit` 通过。
+
+## [2026-12-05] 修复：t66y 图片 S3 备份接入自动化 + library 内网端点
+
+背景：`d369c52` 把图片入 S3 改为复用 `media_backup` 推送链路（删掉自实现的上传），
+但接入层还有两个真实缺口，导致「镜像里跑起来也不会自己备份 t66y 图片」：
+
+- **入队没有调用点**：全仓只有 `tools/t66y_images_enqueue.py` 自己的 docstring 提到
+  `python -m tools.t66y_images_enqueue`，没有任何 boot task / 调度器调用。
+  xhs 图片是在抓取时写进 `MediaAttachment`，所以备份循环自动接管；
+  t66y 只写 `t66y_cdp_item.image_urls`，`enqueue_missing()` 扫不到 → 永远不会建备份任务。
+- **library 容器缺内网 S3 端点**：备份循环跑在 library 进程，群晖 compose 只有
+  crawler 配了 `S3_INTERNAL_ENDPOINT`；为空时 `internal_settings_for()` 走公网 endpoint，
+  触发已修过的 NAT 回流大包卡死。
+
+改动：
+- `api/services/boot_tasks.py`：新增 `t66y_s3_step(engine, phase)` 接缝函数
+  （只建媒体行 / 回写对象键，不碰上传），`start_s3_backup()` 的 60s 循环按
+  `enqueue → enqueue_missing → run_backup_batch → sync` 顺序调用；sqlite 开发模式跳过，
+  老镜像缺模块或任何异常都只记日志，不影响其它平台备份。
+- `deploy/synology/docker-compose.yml`：library 段补 `S3_INTERNAL_ENDPOINT`
+  （与 crawler 一致的内网 Garage 地址）。
+- 测试 `tests/test_s3_boot_enqueue.py` 5 例（入队/回写/异常吞掉/无效 phase/循环接线顺序）。
+
+验证：可跑测试 33 例全绿（含 trace 9、平台 6、导出 13、本修复 5）；`tsc -b --noEmit` 通过。
+
+## [2026-11-30] 新增：抓取行为结构化追踪（run 级 + 请求级）
+
+背景：排查「抓一半没了 / 被 461 拦了 / 某篇一直失败」时，只有
+`scheduler_live.jsonl` 的自由文本和 `scheduled_task_run.log_json` 的最后 200 行，
+回答不了「这轮打了哪些接口、每发多久、重试几次、谁返回的 461」。
+
+审计结果：run 级记录本来就有（`scheduled_task_run` 的起止/耗时/新增/错误 +
+`[MC_RUN_BEGIN]` 标记），**缺的是请求级与数据源级**，且日志是纯文本不可检索。
+
+改动：
+- 新增 `tools/crawl_trace.py`：一行一个 JSON 落到 `logs/trace/crawl-YYYYMMDD.jsonl`
+  （20MB 滚动），kind 分为 `run_start / session_start / http / biz_error / risk /
+  client_summary / run_end`；字段含端点和参数（query 白名单）、HTTP 状态、耗时、
+  字节数、重试序号、风控信号、业务码、run_id/task_id。
+- `media_platform/xhs/client.py`：`request()` 用 `request_span` 包住真实 HTTP 调用
+  （异常/超时/取消也会留痕）；401/403/429 与 461/471 记 `risk`；HTTP 200 但
+  `code != 0` 记 `biz_error`（风控常以 200 返回业务码，只看 status 会漏）。
+- 其余六个平台同款接线（一平台一例测试）：B站（`code=-352/-412/-509` 记
+  `risk`）、抖音（`blocked`/空 body 记 `risk`）、快手（graphql errors 记
+  `biz_error`）、微博（432/418 记 `risk`）、知乎（403 记 `risk`）、贴吧
+  （同步 `requests` 走线程池，span 仍落在同一链路；403/429/`blocked` 记 `risk`）。
+- 运行链路：`main.py` 起进程时写 `session_start`（平台/类型/登录方式）；
+  `api/services/task_scheduler.py` 写 `run_start`（任务名/目标/存储方式/数据目录）
+  与 `run_end`（状态/耗时/新增/更新/跳过/尝试次数/错误）；
+  `build_crawler_env()` 把 `MC_RUN_ID` / `MC_TASK_ID` / `MC_PLATFORM` / `MC_TRIGGER`
+  注入子进程，父子的 trace 用 run_id 对齐；手动抓取也带 `MC_TRIGGER=manual`。
+- 脱敏：Cookie / `a1` / `x-s` / `x-t` / Authorization / 代理账号口令 / 手机号
+  一律替换或指纹化，URL 只保留 path 与白名单 query。
+- 追踪失败不影响抓取：所有写盘异常静默；`CRAWL_TRACE=0` 整体关闭。
+
+检索示例（服务器/容器内）：
+```
+jq -c 'select(.run_id==143)' logs/trace/crawl-20261130.jsonl        # 单轮全链路
+jq -r 'select(.kind=="http") | .status' logs/trace/... | sort | uniq -c
+jq -c 'select(.kind=="risk")' logs/trace/crawl-20261130.jsonl       # 全部风控命中
+jq -c 'select(.kind=="http" and .ok==false)' ...                    # 失败请求
+```
+
+测试：`tests/test_crawl_trace.py` 9 例（字段完整性、异常留痕、风控计数、
+summary 聚合、脱敏、禁用、写盘失败不抛）；`tests/test_platform_trace.py` 6 例
+（一平台一例：断言真实 `request()` 产生 `http` 记录，含重试序号 1..5 与风控标记）。
+与导出相关 13 例一起跑，28 例全绿。
+
+## [2026-11-30] 修复：精简版 library 镜像下「导出所选 PDF」直接 503
+
+现象：拆分部署只关注 library（体积最小）时，`POST /library/api/export/stories`
+和 `/export/pdf` 返回 503「当前部署是精简版 library 服务（不装浏览器内核）」，
+用户只能放弃 PDF。
+
+原因：PDF 依赖 Playwright，而 library 刻意不装（省 ~700MB）；渲染能力
+被硬编码成「本进程有没有 Playwright」，没有利用已经部署的 crawler 服务。
+
+改动：
+- 新增 `api/services/pdf_export.py`：`PDF_EXPORT_BACKEND=auto|local|remote|off`
+  三档决策 —— 本进程有浏览器就本地渲染，否则委托 crawler
+  （Nacos 发现 / `CRAWLER_BASE_URL` 静态兜底），都没有才 503 并给出可执行指引。
+- 新增 crawler 侧内部接口 `POST /crawler/api/internal/export/{print,stories}`
+  （`api/routers/pdf_render.py`），只负责「打印」；排版仍由 library 完成，
+  两边共用 `exporters/pdf_exporter.render_html_to_pdf_bytes`，样式不会漂移。
+- 新增 `POST /library/api/export/stories/table`（`format=csv|json`）：
+  纯 Python 导出，任何镜像可用（CSV 带 BOM、JSON 保留评论树），作为降级出口。
+- `GET /library/api/export/capabilities` 返回 `pdf.available / pdf.backend /
+  message`，前端据此置灰按钮、显示原因；勾选导出失败（503）时自动改用 CSV
+  并说明原因（数据管理页 / 访客页 / 数据文件卡片三处）。
+- 抽出 `exporters/story_records.py`（PDF 与 CSV/JSON 共用同一份查询），
+  `exporters/table_exporter.py` 负责表格导出。
+- 部署：拆分 compose / 群晖 compose / `.env.example` 增加
+  `PDF_EXPORT_BACKEND`、`PDF_EXPORT_REMOTE_TIMEOUT`。
+
+本地验证：`tests/test_export_pdf_backend.py` 13 例全绿；另用假 crawler
+服务跑通「library 排版 → 远端打印 → 下载」链路与 503 降级文案。
+
+## [2026-11-16] 修复：图标库 .bin 备份提示失败（状态与 S3 事实不一致）
+
+现象：表情包库里 `.bin` 备份仍提示失败，但 S3 里对象其实已经存在。
+
+两层原因：
+- 链接层：`emoji_asset.preview_url` 指向 `/s3-backup/object/...`，此前走
+  群晖容器回源，2MB 以上大包卡死（已在上一版改 307 直连修好）。
+- 状态层：`media_backup` 有 28 条 failed，其中 **11 条对象其实已上传成功**
+  （上传后写库那步连接抖动失败），却被标 failed 反复重跑；
+  另 17 条是 Windows 绝对路径 `D://workspace//...` 在群晖容器里不存在，
+  回退到已过期的 `sns-webpic-qc.xhscdn.com/...` CDN 链接 → 403。
+
+改动：`retry_failed()` 重置前先 `head_object` 按 S3 事实自愈——
+对象在（大小一致）直接转 `uploaded`，零下载零重传；对象缺失才重置
+`pending` 重跑。返回 `{reset, healed, missing, total}`，`POST /s3-backup/retry`
+回显自愈数量。
+
+本地实跑：28 条 → **11 条自愈 + 17 条重置**；再用本机缓存补传，
+11 条成功（18.5s），最终仅剩 6 条既无本地文件、也无内联字节、
+源 CDN 已过期的条目（id 84~88、10462），数据不可恢复，保留 failed。
+测试 29 例全绿（新增 1 例自愈回归）。
+
+## [2026-11-16] 修复：外网图片全部加载不出来（代理改 307 直连 S3）
+
+现象：页面图片全部卡死。实测线上 `/s3-backup/object/{key}`：
+1KB 图 0.10s 返回 1036 字节；2MB 图 **25 秒 0 字节**（curl 超时），
+而本机直连同一 S3 对象只要 0.38s —— 与之前视频 0kb/s 同源：
+群晖容器回源自家公网 S3 走 NAT 回流，小包能过、大包卡死。
+
+- `GET /s3-backup/object/{key}` 默认 **307 → S3 预签名 URL**，浏览器直连 S3，
+  不再经 library 容器回源。`Cache-Control: no-store` 防缓存过期签名。
+- 把 `videos.py` 的 `_is_private_host` / `_browser_reachable` /
+  `presign_settings_for` 抽到 `api/lib/s3_presign.py`，图片与视频共用一套
+  「按 Host 分流」：内网访客拿内网地址、外网访客拿公网地址；
+  `S3_PRESIGN_FORCE=internal|public` 可强制覆盖。
+- 历史表情包是 `.bin` + `application/octet-stream`（实测文件头是 WebP），
+  预签名时加 `ResponseContentType=image/webp` 保证浏览器渲染；
+  按「扩展名 → 路径规则」判定，**不做额外 S3 请求**（避免又卡一次）。
+- 签名失败自动回退原字节代理；`S3_BACKUP_READ_MODE=proxy` 可强制代理。
+
+本地实测：外网 Host → `www.joyeuse.cn:3900`、内网 Host → `192.168.10.38:3900`；
+跟随 307 下载 2MB 图 **0.43s / 2038740 字节 / image/webp**。
+视频播放 307 回归正常。测试 28 例全绿（新增 5 例分流用例）。
+
+## [2026-11-16] 修复：图片自动备份大量 ConnectionClosedError
+
+线上 `media_backup` 有 1007 条 failed（11067 uploaded，失败率 8.4%），
+错误几乎全是 `ConnectionClosedError` @ `http://www.joyeuse.cn:3900/photos/emoji/image/...`，
+且 11/16 一天就新增 418 条。全部 `retry_count=3`、`next_retry_at=NULL`，
+重试已耗尽且永远不会自动再试。
+
+根因与视频上传同源：图片备份一直走公网 endpoint，容器访问自家公网域名
+走 NAT 回流，长连接被掐断。之前给图片代理加内网分流时实测 502，是因为
+botocore 把内网地址也送进了 `http_proxy` —— 这个坑已在 af2709b 用
+`proxies={}` + `fast_fail` 修掉，图片上传现在可以安全复用。
+
+- 新增 `tools/s3_client.internal_settings_for()`：统一的「内网直连」配置
+  （fast_fail + proxies={}），视频与图片共用，不再各写一份。
+- `media_backup._upload_with_fallback()`：上传优先内网，**只有连接类错误**
+  才回退公网（403/签名错误不重复尝试）；上传后的 head_object 大小校验
+  用同一 endpoint，避免回退后校验错对象。
+- 历史失败记录需手动重置（见下方说明），新代码不会自动复活已耗尽重试的条目。
+
+本地实测：先取 1 条真实失败记录 → 内网 3.5s 快速失败、回退公网后上传成功；
+再取 20 条批量跑 → **20/20 全部 uploaded，39.6s**（并发 4，本机内网不可达
+所以每条都走了回退路径；群晖内网通则更快）。
+
+## [2026-11-16] 修复：内网 S3 请求被 http_proxy 劫持（上传卡住的真凶）
+
+现象：`S3_INTERNAL_ENDPOINT` 已经配成局域网 IP `http://192.168.10.38:3900`，
+但上传仍会卡几分钟。
+
+实测（同一内网 endpoint，只改一项）：
+
+| 方式 | 耗时 | 错误 |
+|---|---|---|
+| 继承 `HTTP_PROXY`（默认） | **20.5s** | `502 Bad Gateway` |
+| `fast_fail`（2s connect + 1 次重试） | **80.4s** | 502 × 5 次重试 |
+| `fast_fail` + `proxies={}` | **5.5s** | `ConnectTimeoutError`（真直连） |
+
+botocore 默认读 `HTTP(S)_PROXY`，把**内网地址也送去代理**。代理连不到内网，
+挂 20s 才回 502 —— 2s 的连接超时根本没机会生效；`max_attempts` 重试还会把它
+放大到 80s。一个 52MB 视频 7 个分片、2 并发，就是几分钟起步。
+
+- `S3Settings.fast_fail` 的 client 增加 `proxies={}`，强制直连（内网本就不该
+  经过代理）；公网 endpoint 保持原行为。
+- 上传过程日志新增「上传端点」与「上传耗时」，回退公网时也会记一行，在
+  `#/videos` 页面展开即可看出实际走了内网还是公网。
+- 新增 `GET /videos/diag/s3` + 页面「诊断存储」按钮：分别 head_bucket 探测
+  内网/公网 endpoint，直接显示通/不通与延迟。
+
+## [2026-11-16] 修复：转储「全部卡在排队」——批处理锁改原子领取 + 内网快速失败
+
+现象：一次转多个视频，界面上全是「排队中」，没有一条进入「处理中」，
+`POST /videos/run` 返回 `{"started": true}` 但队列毫无动静。
+
+两层原因：
+1. **整批锁**：`_BATCH_LOCK` 在整批执行期间一直占着。只要有一条卡住
+   （实测 `#17` 上传 52MB 卡了 5 分钟），后续所有批次都直接返回
+   `{"running": true}` 空转，其余记录永远领不到。
+2. **内网 endpoint 长超时**：上一版回退图片代理改动时把 `fast_fail` 一并
+   撤掉了，`S3_INTERNAL_ENDPOINT` 不通时按 `connect_timeout=10 × 重试 5 次`
+   等，8MB 分片逐个卡，一条视频能卡几十分钟。
+
+改动：
+- `run_video_batch` 去掉整批锁，改为**原子领取**：条件 `UPDATE ... WHERE
+  status IN (pending, failed) ... RETURNING id` 把记录标成 `uploading`，
+  多个批次并发也不会重复处理；执行受全局 `_exec_sem`
+  （`VIDEO_BATCH_CONCURRENCY` 默认 2）限制。上一批还在跑，后续批次照样能
+  领走剩余记录。
+- 恢复 `S3Settings.fast_fail`：内网 endpoint 用 `connect_timeout=2` +
+  1 次重试，连不上立刻回退公网；公网和图片代理仍用原来的 10s × 5。
+- 修 `reap_stale_uploading` 判据：原来只看 `created_at`，排队很久的记录
+  一被领取就会被立刻打回 `pending`（反复领取、永远跑不完）；现在额外要求
+  「本进程没在跑」（`_STARTED_AT`）。
+- 领取后拿不到存储配置时退回 `pending`，不会卡在 `uploading`。
+
+## [2026-11-16] 新增：视频转储执行记录（状态 / 日志 / 结果 / 终止）
+
+需求：转储任务应该像定时任务那样有执行记录，能看到状态、日志和结果，
+卡住了能在界面上终止，而不是干等。
+
+- **过程日志**：`tools/video_store.log_event()` 把「开始/下载完成/归一化/
+  上传/完成/失败/终止」写进 `logs/video_transfer.jsonl`（随 `./logs` 挂载，
+  容器重启可回溯）；`GET /videos/{id}/logs` 按记录读取。
+- **终止**：`POST /videos/{id}/cancel` 标记取消并 `task.cancel()` 中断正在跑的
+  协程（下载/上传中也能停），状态落 `cancelled`；`POST /videos/cancel-pending`
+  一键终止全部。被终止的任务不消耗重试次数、不会被批处理再捞起。
+- **执行记录页**：新增「视频转储」菜单（`#/videos`），列表含 ID / 来源 /
+  状态 / 原始大小 / 耗时 / 编码 / 结果（object_key）/ 错误，行内展开看过程日志；
+  支持状态筛选、刷新、立即处理、全部终止；有排队/处理中时 3s 自动刷新。
+- 列表接口补 `elapsed_sec`（创建到现在/完成时刻）与 `running`。
+- 顺带修：`useHashRoute` 的 VIEWS 白名单漏了 `videos`，导致 `#/videos` 被当成
+  `crawl` 渲染并崩溃（`status.toUpperCase()`）。
+
+## [2026-11-16] 优化：视频转储批处理改并发，5 条 180 秒跑完
+
+现象：一次点 5 个「转储视频」，全部显示转储中、几分钟没动静。
+
+两层原因：
+1. **批处理串行**：一条一条处理，5 条 30~65MB 顺次跑要 5~8 分钟，
+   每条都显示「转储中」，看起来像卡死。
+2. **锁被占（更严重）**：上一版单条没有超时，一条卡住（下载慢 / 上传重试）
+   就永久持有 `_BATCH_LOCK`，之后 `POST /videos/run` 全返回
+   `{"running": true}` 空转，队列彻底不动。
+
+改动：
+- 批内**并发**（`VIDEO_BATCH_CONCURRENCY` 默认 2），每条用独立
+  `AsyncSession`（不能并发共用）。实测 5 条 **180s**（串行约 5~8 分钟）。
+- 单条超时 900s → **600s**（`VIDEO_ARCHIVE_TIMEOUT`）；超时/异常都落
+  `failed` 并释放锁，不再拖死整批。
+- 失败标记走独立 session，避免污染批处理会话。
+
+## [2026-11-16] 修复：S3_INTERNAL_ENDPOINT 配成容器名时内网仍播不了
+
+线上内网访问拿到的 307 指向 `http://dxflrs-garage:3900/...` —— 容器名只有
+docker 内部能解析，**浏览器解析不了**，所以视频还是打不开。
+
+- 新增 `_browser_reachable()`：IP 一定可用；含点的主机名交给局域网 DNS；
+  **无点的容器名一律视为不可达**，预签名自动回退公网并打 warning。
+- 部署建议：`S3_INTERNAL_ENDPOINT` 要填**局域网 IP**（如
+  `http://192.168.10.38:3900`），容器内和浏览器都能访问；容器名只适合
+  「容器内上传/回源」，不适合生成给浏览器的播放地址。
+
+## [2026-11-16] 修复：内网访问时视频播不了（预签名地址跟访问来源走）
+
+现象：外网访问 `www.joyeuse.cn:18081` 能播，内网访问 `192.168.10.38:18081` 播不了。
+
+原因：`/videos/{id}/stream` 的 307 预签名地址**固定用公网 endpoint**。
+内网浏览器拿到 `www.joyeuse.cn:3900` 后会去连自家公网 IP（NAT 回流），
+家用路由/群晖普遍不支持 hairpin，连接直接失败。
+
+- 新增 `presign_settings_for()`：按请求 `Host` 挑 endpoint ——
+  私网 IP（或与内网 endpoint 同主机）→ 内网 S3 地址，其余 → 公网。
+- 支持 `S3_PRESIGN_FORCE=internal|public` 强制（内网用域名访问时可手动指定）。
+- 实测：`Host: 192.168.10.38:18081` → `http://192.168.10.38:3900/...`；
+  `Host: www.joyeuse.cn:18081` → `http://www.joyeuse.cn:3900/...`。
+
+## [2026-11-16] 修复：大文件上传断连（multipart）+ 容器内走内网对象存储
+
+线上转储「万能浇头冰版梅花肉」最终失败：
+`ConnectionClosedError: Connection was closed before we received a valid response
+from endpoint URL: http://120.40.24.88:3900/videos/...`，任务卡 24 分钟后报错。
+
+- **上传改 multipart**：原来 `upload_file` 把整个文件 `read()` 进内存后单次
+  `put_object`，96MB 走一条长连接，在 NAT 回流链路上必被掐断，且额外多占一个
+  文件大小的内存（这就是内存翻倍的另一半）。改用 boto3 `upload_file`：
+  8MB 分片、每片独立重试、并发 2；client `retries` 2 → 5。
+- **新增 `S3_INTERNAL_ENDPOINT`**：容器内下载/上传/删除优先走局域网 IP 或同一
+  docker 网络的容器名（如 `http://dxflrs-garage:3900`），彻底避开 NAT 回流；
+  不可用时自动回退公网。**预签名播放地址始终用公网 endpoint** —— 浏览器访问不到内网。
+- **backfill 优先 SSR 重解析**：`chapter.ext.video_url` 是抓取当时写死的候选顺序，
+  存量帖仍把 HEVC 原片排最前，backfill 会继续重编码；SSR 才能拿到 h264 兼容档。
+
+## [2026-11-16] 优化：视频优先免转码 + 大幅降低 ffmpeg CPU / 内存
+
+线上现象：转「万能浇头冰版梅花肉」时 ffmpeg 吃满 CPU、内存到 GB 级，一条要十几分钟。
+
+根因：`extract_video_urls` 把 `originVideoKey`（1440×2560 HEVC 原片）排在第一位，
+而小红书同帖其实同时给了 **h264 分档（720×1280，浏览器原生可播）**。
+选了 HEVC 就必须重编码，NAS 上一条就是 8.5 核 / 1.68GB。
+
+### 1. 首选 h264 分档，直接免转码
+- 选流顺序改为 **h264 分档优先**（`XHS_VIDEO_PREFER_H264`，默认开），
+  `originVideoKey` 与其它编码放到最后兜底。
+- 实测同一条视频：下载 h264 档后 `normalize_video` 走 `-c copy` 重封装，
+  **0.29 秒**完成（原 HEVC 重编码 31.7 秒 / 8.5 核 / 1.68GB），CPU 近乎为零。
+- 需要最高画质可设 `XHS_VIDEO_PREFER_H264 = False` 回到清晰度优先。
+
+### 2. 必须重编码时压到「慢一点也别把机器压死」
+- `veryfast / crf23` → **`superfast / crf24`**，并加 `-threads 4`
+  `-rc-lookahead 0` `-refs 1`（都可用环境变量覆盖）。
+- 实测 1440×2560 HEVC：峰值内存 **1678MB → 794MB（-53%）**，
+  平均核数 **8.5 → 4.6（-46%）**，耗时基本持平（31.7s → 33.2s），输出体积 +44%。
+
+### 3. 可选硬件转码（VAAPI）
+- `VIDEO_HWACCEL=auto` 时自动探测 `/dev/dri/renderD128` 与 `h264_vaapi`，
+  可用就硬编、不可用静默回退 libx264；显式 `none` 可关闭。
+- 镜像容错安装 `i965-va-driver` / `mesa-va-drivers`；compose 里给了
+  `devices: ["/dev/dri:/dev/dri"]` 的注释示例（没有核显的机器不要开）。
+
+### 4. 回收僵尸 uploading
+- 进程崩溃 / 容器重启会把记录永久留在 `uploading`，批量只捡 `pending/failed`，
+  表现为「一直转码中」且永不重试。现在超过 `VIDEO_STALE_UPLOAD_MIN`
+  （默认 15 分钟）自动重新排队。
+
+## [2026-11-15] 修复：视频改为「封面点击播放」+ 播放 0kb/s
+
+### 播放 0kb/s
+- 线上 stream 的小 Range 正常（1KB 秒回 206），但 **≥64KB 的 Range 90 秒吐 0 字节**，
+  正好卡在 `_chunks()` 的 `body.read(64*1024)`。本地直连同一 S3 读 64KB 仅 0.02s，
+  说明不是解析/编码问题，而是**群晖容器回源对象存储的 NAT 回流/大包问题**。
+- `GET /videos/{id}/stream` 默认改为 **307 重定向到 S3 预签名 URL**（`Cache-Control: no-store`
+  避免缓存过期签名），浏览器直连 S3，Range/206 由 S3 直出，library 容器不再代理字节。
+  签名失败自动回退原代理；`VIDEO_STREAM_MODE=proxy` 可强制走代理。
+  实测：307 → 206 1MB/0.69s（1.5MB/s），真实 Chrome `readyState=4`、无报错。
+
+### 位置与交互
+- 不再在详情页顶部另塞一个 `<video>`。新增 `VideoPlayContext`，`MediaImage` 用
+  `coverUrl` 精确匹配视频帖首图后，把该图替换为「封面 + 半透明 ▶️」；
+  点击原地切换播放器（autoPlay），右上角可返回封面。不影响评论图片 / 列表卡片。
+- 原始大小仍展示，改为封面/播放器右下角的小徽标（hover 看精确字节与编码信息）。
+
+## [2026-11-15] 修复：部署同步误排除前端目录，视频播放器始终进不了镜像
+
+- `deploy/server-update.sh` 的 `rsync --exclude 'data/'` 未锚定传输根，会匹配
+  **任意层级**的 `data/` 目录，把 `webui/src/components/data/` 一起排除。
+  结果服务器上的详情页组件永远停在首次同步（11/05）的版本，
+  `VideoAttachment.tsx` 从未同步过去，`npm run build` 产出的前端自然没有播放器。
+  后端接口其实早已更新（`/stories` 返回 `note_type: video`、
+  `POST /videos/backfill` 返回 200），但线上 bundle 里 `videos` /
+  `original_size_bytes` / `转储视频` 全为 0 —— 所以反复 `docker compose pull`
+  也不会让详情页出现视频。
+- 所有排除模式改为前导 `/` 锚定根目录。服务器端 dry-run 对照验证：
+  旧规则丢掉 `webui/src/components/data/VideoAttachment.tsx`，新规则放行，
+  同时项目根 `data/` 仍被正确排除。
+- 本地 `npm run build` 产出 `index-ChYaUGiS.js`，确认含全部视频代码。
+- 补记：上一版「`videos` 桶从未创建」的判断有误 —— 桶 11/13 就建好了，
+  只是没授权任何 access key（`keys: []`）。已在 Garage WebUI 授权并把存量
+  视频迁回 `videos` 桶；回退逻辑保留作为桶不可用时的兜底。
+
+## [2026-11-15] 视频转储跑通：桶回退 + 登记开关 + 存量补建
+
+线上现象：抓过的视频帖详情页没有播放器，S3 里也查不到视频。逐层排查后
+定位到 **三个彼此独立的断点**，这一版全部修掉，并在本机对真实帖子跑通了
+「登记 → 下载 → 转码 → 上传 S3 → Range 播放」全链路。
+
+### 1. 修复：`videos` 桶不存在导致整条链路失败（直接原因）
+- 线上对象存储只有 `photos` 桶，`videos` 桶**从未创建**，且这把 key 无建桶
+  权限（`head_bucket` 403 / `create_bucket` 报 `BucketAlreadyExists`）。
+  原来的 `ensure_bucket()` 直接抛错，每条视频都在最后一步失败。
+- 新增 `video_target()`：独立 `videos` 桶可用就用它；不可用自动退回
+  **当前图片备份桶 + `videos/` 前缀**（`videos/xhs/<content_id>/<sha16>.mp4`），
+  并在日志里提示「如需独立桶请自行创建并授权」。
+- 读/删对象改为**按库表记录的 `bucket` 字段**取存储配置
+  （`stream`、`purge`、`video_settings(bucket=...)`），不再用默认桶去猜。
+
+### 2. 修复：抓取侧根本没登记（没人写 `video_asset`）
+- **手动「详情」抓取**原来不注入 `ENABLE_VIDEO_BACKUP`，视频帖只落文字+封面；
+  现在 `crawler_manager` 在 `crawler_type == detail` 时注入 `=1`
+  （列表/搜索/创作者模式仍按配置默认关闭，避免批量拉片）。
+- **账号行为抓取**（点赞/收藏）原来无条件跳过视频帖，开关形同虚设；
+  现在开关打开时视频帖照常抓详情（拿到直链登记 + 视频帖评论）。
+
+### 3. 修复：SSR 兜底抓到的视频解析成 0 条
+- `extract_video_urls()` 只认 snake_case `master_url`，而
+  `__INITIAL_STATE__`（免登录 SSR 兜底）给的是 camelCase `masterUrl`。
+  现在两种都认，并把 `backupUrls` 一并收进候选直链。
+
+### 4. 新增：存量视频帖「转储视频」（不必重抓）
+- `POST /videos/backfill`（body `{story_id}`）：优先用抓取时已落在
+  `story_chapter.ext.video_url` 的直链；缺失时免登录重拉详情页补解析。
+  幂等登记后交给后台批处理，详情页轮询自动出播放器。
+- `GET /stories/{id}` 的 chapters 增加 `note_type` / `has_video_source`；
+  详情页据此在**没有视频记录**时显示「转储视频」按钮。
+
+### 5. 回退：登录块恢复原始流程
+- 上一版「浏览器已登录就跳过登录校验」方向不对（判断的是另一套 profile），
+  已还原为原始逻辑（仅保留登录成功时发 `[QRCODE_CLEAR]`）。
+
+### 测试
+- `tests/test_xhs_video_pipeline.py`（8 例）：驼峰/蛇形直链解析、
+  按 story 补建、非视频帖拒绝、幂等、登记钩子开/关两态。
+- `tests/test_videos_api.py`（6 例）随新签名更新。
+- 本机实跑：真实帖子 96,669,824B 源片 → 转码 H.264/AAC 196.5s →
+  上传 `photos/videos/xhs/...`；`GET /videos/{id}/stream` 返回 206 +
+  `bytes 0-2047/96669823`，首字节含 `ftyp`。
+
 ## [2026-11-13] 小红书视频贴转储 S3 videos 桶 + 镜像构建精简
 
 需求：视频贴转储到 `videos` 桶；定时任务默认不勾选；统一 H.264/AAC MP4

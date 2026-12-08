@@ -30,6 +30,17 @@ router = APIRouter(prefix="/crawler", tags=["crawler"])
 @router.post("/start")
 async def start_crawler(request: CrawlerStartRequest):
     """Start crawler task"""
+    # 草榴社区（t66y）不走 main.py 平台框架：直接透传会得到
+    # `typer BadParameter: 't66y' is not one of 'xhs', ...` 这种看不懂的错误。
+    from constant.platforms import is_t66y
+
+    if is_t66y(getattr(request.platform, "value", str(request.platform))):
+        raise HTTPException(
+            status_code=400,
+            detail="草榴社区（t66y）请用「草榴社区」页面的抓取按钮，"
+                   "或在「定时任务」里建 platform=t66y / 类型=板块 的任务后触发。",
+        )
+
     # 搜索模式必须给关键词：项目不提供默认关键词，避免"没填却抓了别的"
     if request.crawler_type == CrawlerTypeEnum.SEARCH and not (request.keywords or "").strip():
         raise HTTPException(

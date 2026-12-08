@@ -349,6 +349,11 @@ class XiaoHongShuCrawler(AbstractCrawler):
             # web_session 这个键，过期 Cookie 也能通过，会拿死 Cookie 污染账号池，
             # 下次启动又被取出来注入，表现为"每次都登录失败还查不出原因"。
             if await self.xhs_client.pong():
+                # 已登录：清掉可能残留的扫码弹窗（避免右下角 FAB 一直显示过期二维码）
+                try:
+                    utils.logger.info("[QRCODE_CLEAR]")
+                except Exception:
+                    pass
                 try:
                     from tools.cookie_sync import sync_login_to_pool
 
@@ -1007,6 +1012,9 @@ class XiaoHongShuCrawler(AbstractCrawler):
         get_note_detail_task_list = []
         skipped_video = 0
         skipped_archived = 0
+        # 视频转储开关打开时，视频帖也要抓详情——否则开关形同虚设：
+        # 详情都不抓，既没有视频直链可登记，也拿不到视频帖的评论。
+        keep_video_notes = bool(getattr(config, "ENABLE_VIDEO_BACKUP", False))
         # 本次「新帖」抓取额度，按行为独立计数。列表本身会一直翻到
         # has_more=False（跨过的老帖不算消耗额度），否则增量模式下永远
         # 只会扫到最前面几页的已归档帖子。
@@ -1136,10 +1144,11 @@ class XiaoHongShuCrawler(AbstractCrawler):
                 note_id = str(note.get("note_id") or note.get("id") or "")
                 if not note_id:
                     continue
-                if (note.get("type") or "") == "video":
+                if (note.get("type") or "") == "video" and not keep_video_notes:
                     skipped_video += 1
                     utils.logger.info(
-                        f"[get_account_behavior_notes] 跳过视频帖 {note_id}")
+                        f"[get_account_behavior_notes] 跳过视频帖 {note_id}"
+                        f"（未开启视频转储；开启后视频帖会抓详情并转储）")
                     continue
                 if note_id in known_ids:
                     skipped_archived += 1
