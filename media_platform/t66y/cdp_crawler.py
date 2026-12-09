@@ -137,14 +137,17 @@ async def _mark_no_content(item_key: Any) -> None:
         await engine.dispose()
 
 
-def start_page_for(incremental: bool, cursor: Dict[str, Any]) -> int:
+def start_page_for(incremental: bool, cursor: Dict[str, Any],
+                   fill_missing: bool = False) -> int:
     """本板块从第几页开始翻。
 
     增量：永远从第 1 页开始 —— 新帖只会在列表最前面，
     从 last_page+1 续抓等于永远看不到新帖（2026-12-06 实测整轮 0 条）。
+    补齐：也必须从第 1 页开始 —— 目的是「找出库里没有的」，
+    只从断点往后翻会漏掉断点之前的历史缺失。
     全量续抓：从断点下一页继续。
     """
-    if incremental:
+    if incremental or fill_missing:
         return 1
     return int((cursor or {}).get("last_page") or 0) + 1
 
@@ -742,6 +745,7 @@ class T66yCdpCrawler:
         include_content: bool = True,
         resume: bool = False,
         incremental: bool = False,
+        fill_missing: bool = False,
         enrich_limit: int = 0,
         incremental_stop_after: int = 20,
         page_interval: Optional[float] = None,
@@ -764,6 +768,18 @@ class T66yCdpCrawler:
         self.resume = resume
         #: 增量：从第 1 页扫，连续 N 条已完整入库即停（新帖永远在第 1 页）
         self.incremental = incremental
+        #: **全量补齐**：把每个板块**所有页**都扫一遍，
+        #: 但只对「库里没有 / 库里有但正文缺失」的条目开详情页。
+        #:
+        #: 为什么需要这个独立模式（不能直接用全量模式）：
+        #   全量模式（incremental=False）会**无条件**给列表上每个条目
+        #   开详情页 —— 12.5 万条 × 10s/条 ≈ **350 小时**，纯粹重复劳动，
+        #   而且会把站点打限流。
+        #:   增量模式虽然跳过已入库的，但它**只从第 1 页扫**，
+        #:   第 2 页之后的历史缺失永远补不上。
+        #: 补齐模式 = 全量翻页(找全) + 增量跳过(免重复)，
+        #:   两者兼得：翻页成本低(列表页 10s/页)，详情页只花在缺失条目上。
+        self.fill_missing = fill_missing
         #: 每轮先补采多少条「空正文/缺磁力」历史条目（0 = 不补）
         self.enrich_limit = max(0, int(enrich_limit or 0))
         #: 连续多少条「已完整」判定增量到头
@@ -1180,9 +1196,9 @@ class T66yCdpCrawler:
         async with store.session() as db:
             deleted = await store.deleted_keys(db) if db is not None else set()
 
-        # 翻页断点（只有**全量续抓**才用；增量模式必须从第 1 页开始）
+        # 翻页断点（只有**全量续抓**才用；增量/补齐模式必须从第 1 页开始）
         cursor = {"last_page": 0, "list_complete": False}
-        if self.resume and not self.incremental:
+        if self.resume and not self.incremental and not self.fill_missing:
             async with store.session() as db_cursor:
                 if db_cursor is not None:
                     cursor = await store.get_page_cursor(db_cursor, board.fid)
@@ -1202,7 +1218,8 @@ class T66yCdpCrawler:
         # 增量模式：新帖永远出现在第 1 页，必须从头扫；last_page/list_complete
         # 都不能当「以后不用抓」的永久标记（2026-12-06 实测整轮 20s 抓 0 条，
         # 11 个板块全被判「已翻完」）。
-        start_page = start_page_for(self.incremental, cursor)
+        # 补齐模式同理：从第 1 页扫每一页，才能找出历史缺失。
+        start_page = start_page_for(self.incremental, cursor, self.fill_missing)
         last_done = start_page - 1
         #: 连续「已完整入库」计数（增量到头判据）
         known_streak = 0
@@ -1303,10 +1320,13 @@ class T66yCdpCrawler:
             else:
                 repeat_hits = 0
             seen_page_keys.add(page_keys)
-            # 增量：本页哪些条目已「完整入库」（有正文 + 详情已扫过）。
-            # 这类条目不必再开详情页，连续命中到阈值即判定增量到头。
+            # 本页哪些条目已「完整入库」（有正文 + 详情已扫过）。
+            # 这类条目不必再开详情页。
+            #   * 增量模式：连续命中到阈值即判定增量到头，停止翻页；
+            #   * 补齐模式：命中只**跳过详情页**，**继续翻页**
+            #     （翻页是「找全」的关键，必须扫完每一页）。
             known_complete: set = set()
-            if self.incremental:
+            if self.incremental or self.fill_missing:
                 async with store.session() as db_known:
                     if db_known is not None:
                         known_complete = await store.known_complete_keys(
@@ -1335,12 +1355,15 @@ class T66yCdpCrawler:
                         self.stats.items_skipped_deleted += 1
                         continue
 
-                    # 增量水位线：已完整入库的帖子跳过详情页，
-                    # 连续 N 条说明后面的全是旧帖 → 本板块增量到头。
-                    if self.incremental and str(item.tid) in known_complete:
+                    # 增量水位线：已完整入库的帖子跳过详情页。
+                    #   * 增量模式：连续 N 条说明后面的全是旧帖 → 增量到头，停止翻页；
+                    #   * 补齐模式：只跳过详情页，**继续翻页**
+                    #     （后面可能还有没入库的条目，必须扫完）。
+                    if (self.incremental or self.fill_missing) \
+                            and str(item.tid) in known_complete:
                         self.stats.items_skipped_known += 1
                         known_streak += 1
-                        if known_streak >= self.incremental_stop_after:
+                        if self.incremental and known_streak >= self.incremental_stop_after:
                             utils.logger.info(
                                 f"[t66y-cdp] fid={board.fid} 连续 {known_streak} 条已是最新"
                                 f"（第 {page_no} 页），判定增量到头，停止翻页"
@@ -1386,8 +1409,10 @@ class T66yCdpCrawler:
           * 实测生产库 fid=2 有 9131 条（全量早该到第 91 页左右），
             last_page 却被增量跑重置成 3。
         增量只是「扫新帖」，不推进全量断点 —— 断点只由全量模式维护。
+        补齐模式同理：它也是「从第 1 页重扫全站」，写 last_page 会把
+        全量攒的断点覆盖成补齐本轮翻的页数，两者互相破坏。
         """
-        if self.incremental:
+        if self.incremental or self.fill_missing:
             return
         if db is None:
             return

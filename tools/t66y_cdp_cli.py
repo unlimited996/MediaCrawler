@@ -53,6 +53,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     p.add_argument("--incremental", action="store_true",
                    help="增量模式：从第 1 页扫，连续 N 条已完整入库即停"
                         "（新帖永远在第 1 页）；与 --resume 互斥语义")
+    p.add_argument("--fill-missing", action="store_true",
+                   help="全量补齐：把每个板块**所有页**都扫一遍，"
+                        "只对「库里没有/正文缺失」的条目开详情页。"
+                        "增量只扫第 1 页，补不上历史缺失；"
+                        "纯全量会把已入库的条目全部重抓一遍。")
     p.add_argument("--enrich-limit", type=int, default=20,
                    help="每轮先补采多少条「空正文/缺磁力」历史条目（0=不补）")
     p.add_argument("--resume", action="store_true",
@@ -106,6 +111,7 @@ async def run(args: argparse.Namespace) -> int:
         include_content=not args.list_only and t66y_config.T66Y_CDP_INCLUDE_CONTENT,
         resume=args.resume,
         incremental=args.incremental,
+        fill_missing=args.fill_missing,
         enrich_limit=args.enrich_limit,
         cookies=_parse_cookie_str(args.cookies) or None,
         request_interval=args.request_interval,
