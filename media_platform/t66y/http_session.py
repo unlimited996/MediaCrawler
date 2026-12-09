@@ -294,6 +294,19 @@ class T66yHttpSession:
                         f"HTTP {resp.status_code}", url=url,
                         reason="http_" + str(resp.status_code),
                     )
+                if resp.status_code == 403:
+                    # ⚠️ 403 在本站是**限流信号**，不是「无权访问」——
+                    # 实测同一个列表页 URL 上一分钟 403、下一分钟就 200，
+                    # 说明是 Cloudflare 的**临时**拦截，重试有意义。
+                    #
+                    # 之前把它归到「4xx 直接失败」，落进下面那个**无日志**的
+                    # 通用异常分支：连续 3 次重试（每次 5/10/20s 退避），
+                    # 整个过程**日志里一行都没有** —— 表现为「抓取卡住、
+                    # 20 分钟无任何输出」，极难排查（2026-12-09 实测踩过）。
+                    # 现在按限流处理：退避重试 + 明确日志。
+                    raise RateLimitError(
+                        f"HTTP 403（站点限流）", url=url, reason="http_403",
+                    )
                 if resp.status_code >= 400:
                     raise DataFetchError(
                         f"HTTP {resp.status_code}", url=url,
@@ -321,12 +334,26 @@ class T66yHttpSession:
                 )
                 await asyncio.sleep(delay)
             except Exception as e:  # noqa: BLE001
+                # 通用异常（网络抖动/超时/4xx 非 403）：
+                # ⚠️ 之前这个分支**不打任何日志** —— 重试过程完全静默，
+                # 表现就是「进程在跑、日志一行不动」，无法判断是在退避
+                # 还是真卡死（2026-12-09 实测踩过）。
+                # 现在每次重试都记一行，重试耗尽时抛出前也记一行。
                 last_exc = e
                 self.stats["failures"] += 1
                 if attempt >= self.max_retries:
+                    utils.logger.warning(
+                        f"[t66y-http] 请求重试耗尽（{type(e).__name__}: "
+                        f"{str(e)[:80]}），放弃：{url[:120]}"
+                    )
                     break
                 self.stats["retries"] += 1
                 delay = 5.0 * (2 ** attempt) + random.uniform(0, 1.5)
+                utils.logger.warning(
+                    f"[t66y-http] 请求异常（{type(e).__name__}: {str(e)[:80]}），"
+                    f"{delay:.0f}s 后重试（第 {attempt + 1}/{self.max_retries} 次）"
+                    f"：{url[:100]}"
+                )
                 await asyncio.sleep(delay)
 
         assert last_exc is not None

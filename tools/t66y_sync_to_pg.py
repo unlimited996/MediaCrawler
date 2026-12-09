@@ -321,10 +321,23 @@ def convert_row(row: sqlite3.Row, spec: Dict[str, Any]) -> List[Any]:
 
 def fetch_batches(
     src: sqlite3.Connection, table: str, spec: Dict[str, Any], batch: int,
-    limit: int = 0,
+    limit: int = 0, since: str = "",
 ):
     cols = ", ".join(spec["columns"])
     sql = f"SELECT {cols} FROM {table}"
+    # 增量：只取「抓取时间 >= since」的行。
+    # 为什么需要：全量 upsert 12 万行实测要 ~13 分钟，而日常增量抓取
+    # 只新增几十条 —— 全量重跑纯属浪费。since 用源库的 crawled_at
+    # （每条被抓到/更新时都会刷新），覆盖「新增 + 内容更新」两种变化。
+    #
+    # ⚠️ 只有**含 crawled_at 列的表**才能这么过滤 —— t66y_cdp_category
+    # 没有这一列（它用 last_crawled_at），硬加 WHERE 会报
+    # 「no such column: crawled_at」。这类表直接全量同步（它只有几十行）。
+    if since and "crawled_at" in spec["columns"]:
+        sql += f' WHERE crawled_at >= "{since}"'
+    elif since and "last_crawled_at" in spec["columns"]:
+        # t66y_cdp_category 用 last_crawled_at（板块级游标时间）
+        sql += f' WHERE last_crawled_at >= "{since}"'
     if limit:
         sql += f" LIMIT {int(limit)}"
     # ⚠️ row_factory 必须在 execute **之前**设置 —— sqlite3 的 cursor
@@ -357,6 +370,7 @@ def sync_table(
     limit: int = 0,
     failed: Optional[List[Dict[str, Any]]] = None,
     failed_file: Optional[str] = None,
+    since: str = "",
 ) -> int:
     from psycopg import sql
 
@@ -385,7 +399,7 @@ def sync_table(
         action = sql.SQL("DO NOTHING")
 
     src.row_factory = sqlite3.Row
-    for batch_rows in fetch_batches(src, table, spec, batch, limit):
+    for batch_rows in fetch_batches(src, table, spec, batch, limit, since):
         if dry_run:
             total += len(batch_rows)
             continue
@@ -578,6 +592,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="只对上次失败的行重试一次同步（正常数据不受影响）")
     p.add_argument("--delete-failed", action="store_true",
                    help="重试后仍失败的行从源库删除（只删这些行）")
+    p.add_argument("--since", default="",
+                   help="增量同步：只同步源库里 crawled_at >= 该时间的行"
+                        "（格式 'YYYY-MM-DD HH:MM:SS'）。不传 = 全量")
     args = p.parse_args(argv)
 
     import psycopg
@@ -657,7 +674,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             logger(f"  {t}: 源 {src_count:,} 行 / 目标现有 {pg_count:,} 行")
             sync_table(pg, src, t, spec, args.batch, args.dry_run, args.truncate,
                        logger, args.limit, failed=all_failed,
-                       failed_file=args.failed_file)
+                       failed_file=args.failed_file, since=args.since)
             with pg.cursor() as cur:
                 cur.execute(f"SELECT COUNT(*) FROM {t}")
                 after = cur.fetchone()[0]

@@ -1223,7 +1223,12 @@ class T66yCdpCrawler:
             if self.page_interval and page_no > start_page:
                 await asyncio.sleep(self.page_interval)
             try:
+                t_page = time.time()
                 html = await session.fetch_html(url, wait_selector="tr.tr3.t_one.tac")
+                utils.logger.info(
+                    f"[t66y-cdp] fid={board.fid} 第 {page_no} 页列表获取成功"
+                    f"（{len(html)} 字节，耗时 {time.time() - t_page:.1f}s）"
+                )
             except Exception as e:  # noqa: BLE001
                 # 网络/解析异常：不推进断点，下次从这一页重来
                 self.stats.pages_failed += 1
@@ -1409,8 +1414,13 @@ class T66yCdpCrawler:
 
         if self.include_content:
             detail: Optional[ThreadDetail] = None
+            t_detail = time.time()
             html = await session.fetch_html(
                 source_url, wait_selector="div.tpc_content", isolated=isolated
+            )
+            utils.logger.info(
+                f"[t66y-cdp] tid={item.tid} 详情获取成功"
+                f"（{len(html)} 字节，耗时 {time.time() - t_detail:.1f}s）"
             )
             # ⚠️ 403 必须在这里识别并抛出去 —— 不能静默往下走：
             # 403 页里没有帖子行，解析出来是空正文，落库后 content_text=''，
@@ -1461,6 +1471,16 @@ class T66yCdpCrawler:
             await self._save_item(db, store, board, item, content_text, content_html,
                                  summary, image_urls, published_ts, author, source_url,
                                  raw_json)
+            # ⚠️ **每条抓完立即提交**（页级 session 只是为了复用连接，
+            # 不是为了攒一个大事务）。
+            # 之前是「整页 100 条处理完才 commit」，而详情页每条要 10s
+            # （robots.txt 1/10）→ 一页的事务要开 **十几分钟**。
+            # 后果实测（2026-12-09）：
+            #   * 抓取中途被 kill/断网 → 这一页已抓的几十条**全部丢失**，
+            #     源库计数纹丝不动，日志却显示「已落库」，极具迷惑性；
+            #   * 外部读源库看到的是旧数据，无法判断进度。
+            # 逐条 commit 后：抓到即落盘，中断只丢当前这一条。
+            await db.commit()
             return
 
         async with store.session() as own_db:
@@ -1504,3 +1524,7 @@ class T66yCdpCrawler:
             self.stats.items_new += 1
         else:
             self.stats.items_updated += 1
+        utils.logger.info(
+            f"[t66y-cdp] tid={item.tid} 已落库"
+            f"（{'新增' if is_new else '更新'}，累计新增 {self.stats.items_new}）"
+        )

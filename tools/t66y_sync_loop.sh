@@ -15,7 +15,38 @@ INTERVAL="${INTERVAL:-1200}"
 LOG="logs/t66y_sync_loop.log"
 SYNC_LOCK="logs/.t66y_sync.lock"
 
+# 增量同步的水位线文件：记录上次同步到的源库 crawled_at 上限。
+# 为什么用增量而不是每轮全量：全量 upsert 12 万行实测 ~13-20 分钟，
+# 而日常增量抓取只新增几十条 —— 每 20 分钟全量重跑纯属浪费，
+# 还会和抓取任务抢源库的读锁。
+# 水位线取「本轮实际同步到的最大 crawled_at」，下一轮从该点继续。
+# 留 60s 重叠窗口，避免边界行漏同步（抓取与同步并发时，
+# 同一秒内入库的行可能落在水位线两侧）。
+SINCE_FILE="${SINCE_FILE:-logs/.t66y_sync_since}"
+OVERLAP_SEC="${OVERLAP_SEC:-60}"
+
 mkdir -p logs
+
+read_since() {
+    if [ -f "$SINCE_FILE" ]; then
+        cat "$SINCE_FILE" 2>/dev/null | tr -d '\r\n'
+    fi
+}
+
+write_since() {
+    # 取源库当前最大 crawled_at 作为下一轮的水位线
+    local ts
+    ts=$(.venv/Scripts/python.exe -c "
+import sqlite3
+c=sqlite3.connect('database/sqlite_tables.db',timeout=60)
+r=c.execute('SELECT MAX(crawled_at) FROM t66y_cdp_item').fetchone()[0]
+print(r or '')
+" 2>/dev/null | tr -d '\r\n')
+    if [ -n "$ts" ]; then
+        printf '%s' "$ts" > "$SINCE_FILE"
+        echo "$ts"
+    fi
+}
 
 # ⚠️ 日志轮转：旧实现每轮都往同一个文件追加，且「跳过本轮」分支
 # **没有 sleep** → 锁一旦残留就变成**忙循环**，几小时能写 130MB 垃圾日志
@@ -90,9 +121,38 @@ while true; do
     #   12 万行全量 upsert 实测需 ~13-20 分钟（回填任务同时在写源库时更慢，
     #   WAL 竞争会拖慢读取）。原来的 900s（15 分钟）不够，
     #   会把进程砍在半路 → 失败清单来不及落盘 → 数据停在半截。
-    timeout "${SYNC_TIMEOUT:-3600}" .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
+    #   增量模式下只需几秒，超时按增量/全量分别给足余量。
+    SINCE_ARG=$(read_since)
+    if [ -n "$SINCE_ARG" ]; then
+        # 水位线往前挪 OVERLAP_SEC 秒，重叠窗口防漏同步
+        SINCE_ISO=$(.venv/Scripts/python.exe -c "
+import sys, datetime
+ts = sys.argv[1].strip().replace('T', ' ')
+try:
+    d = datetime.datetime.fromisoformat(ts) - datetime.timedelta(seconds=int(sys.argv[2]))
+    print(d.strftime('%Y-%m-%d %H:%M:%S'))
+except Exception:
+    print('')
+" "$SINCE_ARG" "$OVERLAP_SEC" 2>/dev/null | tr -d '\r\n')
+        if [ -n "$SINCE_ISO" ]; then
+            echo "[$(date '+%F %T')] 增量同步（crawled_at >= ${SINCE_ISO}）" >> "$LOG"
+            timeout "${SYNC_TIMEOUT:-3600}" .venv/Scripts/python.exe -m tools.t66y_sync_to_pg \
+                --since "$SINCE_ISO" >> "$LOG" 2>&1
+        else
+            echo "[$(date '+%F %T')] 水位线格式异常，改用全量同步" >> "$LOG"
+            timeout "${SYNC_TIMEOUT:-3600}" .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
+        fi
+    else
+        echo "[$(date '+%F %T')] 首次同步（水位线未建立），执行全量" >> "$LOG"
+        timeout "${SYNC_TIMEOUT:-3600}" .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
+    fi
     rc=$?
     rm -f "$SYNC_LOCK"
+    # 同步成功后推进水位线（失败则保持不变，下轮重试）
+    if [ "$rc" -eq 0 ]; then
+        new_ts=$(write_since)
+        [ -n "$new_ts" ] && echo "[$(date '+%F %T')] 水位线已推进到 ${new_ts}" >> "$LOG"
+    fi
     scanned=$(.venv/Scripts/python.exe -m tools.t66y_full_repair --status 2>/dev/null \
         | grep '已确认详情' | grep -oE '[0-9,]+' | head -1)
     echo "[$(date '+%F %T')] 同步结束 rc=$rc（已确认详情 ${scanned:-?}）" >> "$LOG"
