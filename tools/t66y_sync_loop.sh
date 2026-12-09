@@ -13,25 +13,68 @@ export POSTGRES_DB_NAME="${POSTGRES_DB_NAME:-imdb}"
 
 INTERVAL="${INTERVAL:-1200}"
 LOG="logs/t66y_sync_loop.log"
+SYNC_LOCK="logs/.t66y_sync.lock"
 
 mkdir -p logs
+
+# ⚠️ 日志轮转：旧实现每轮都往同一个文件追加，且「跳过本轮」分支
+# **没有 sleep** → 锁一旦残留就变成**忙循环**，几小时能写 130MB 垃圾日志
+#（2026-12-08 17:18 → 12-09 19:25 就是这样把同步彻底卡死的）。
+# 现在：① 跳过时也 sleep；② 日志超过上限就轮转。
+MAX_LOG_BYTES="${MAX_LOG_BYTES:-20971520}"   # 20MB
+
+rotate_log() {
+    if [ -f "$LOG" ]; then
+        sz=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+        if [ "$sz" -gt "$MAX_LOG_BYTES" ]; then
+            mv -f "$LOG" "${LOG}.1"
+        fi
+    fi
+}
+
+# 锁是否陈旧（写入的 PID 已不存在）。
+# 强杀（TaskStop / kill -9）时 finally 不会执行 → 锁文件残留 → 循环永远跳过。
+lock_is_stale() {
+    [ -f "$SYNC_LOCK" ] || return 1
+    local pid
+    pid=$(cat "$SYNC_LOCK" 2>/dev/null | tr -cd '0-9')
+    [ -n "$pid" ] || return 0          # 空/非法内容 → 视为陈旧
+    if tasklist //FI "PID eq $pid" 2>/dev/null | grep -q "$pid"; then
+        return 1                       # 进程还活着 → 锁有效
+    fi
+    return 0                           # 进程没了 → 陈旧
+}
+
 echo "[$(date '+%F %T')] 同步循环启动，每 ${INTERVAL}s 一次" >> "$LOG"
 
 # 先立即跑一轮，再进入间隔 —— 「恢复并启动」应该马上生效，
 # 而不是干等一个 INTERVAL 才跑第一次。
 while true; do
+    rotate_log
+
     # ⚠️ 这里**不**因回填任务在跑就跳过：
     #   同步对源 SQLite 只**读**（写的是 PG），回填任务写的是源库 ——
     #   读写并发在 WAL 模式下是安全的（之前那次崩溃是两个进程**都写**源库）。
     #   真正要防的是「两个同步循环同时跑」，用**同步自己的锁**。
-    SYNC_LOCK="logs/.t66y_sync.lock"
     if [ -f "$SYNC_LOCK" ]; then
-        echo "[$(date '+%F %T')] 已有同步进程在跑（$SYNC_LOCK 存在），跳过本轮" >> "$LOG"
-        continue
+        if lock_is_stale; then
+            echo "[$(date '+%F %T')] 发现陈旧同步锁（pid=$(cat "$SYNC_LOCK" 2>/dev/null) 已不存在），清理后继续" >> "$LOG"
+            rm -f "$SYNC_LOCK"
+        else
+            echo "[$(date '+%F %T')] 已有同步进程在跑（$SYNC_LOCK 存在），跳过本轮" >> "$LOG"
+            # ⚠️ 必须 sleep：否则就是忙循环，会把日志刷成百 MB 垃圾。
+            sleep 30
+            continue
+        fi
     fi
+
     echo "[$(date '+%F %T')] 开始同步" >> "$LOG"
-    : > "$SYNC_LOCK"
-    timeout 900 .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
+    echo $$ > "$SYNC_LOCK"
+    # ⚠️ 超时必须**大于**一轮完整同步的耗时：
+    #   12 万行全量 upsert 实测需 ~20 分钟（回填任务同时在写源库，
+    #   WAL 竞争会进一步拖慢）。原来的 900s（15 分钟）不够，
+    #   会把进程砍在半路 → 失败清单来不及落盘 → 数据停在半截。
+    timeout "${SYNC_TIMEOUT:-3600}" .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
     rc=$?
     rm -f "$SYNC_LOCK"
     scanned=$(.venv/Scripts/python.exe -m tools.t66y_full_repair --status 2>/dev/null \

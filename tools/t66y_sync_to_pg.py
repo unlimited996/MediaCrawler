@@ -28,12 +28,17 @@ import sqlite3
 import sys
 import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 DEFAULT_SRC = os.path.join(ROOT, "database", "sqlite_tables.db")
+
+#: 同步失败记录的落盘清单。失败行必须**持久化**，否则：
+#   * 同步是循环跑的，下一轮还会再撞同一行；
+#   * 没法「只针对异常数据重跑」（用户明确要求）。
+DEFAULT_FAILED_FILE = os.path.join(ROOT, "logs", "t66y_sync_failed.json")
 
 #: 生产 PG 连接（与 deploy/synology/docker-compose.yml 的环境变量一致）。
 #: 密码从环境变量 MC_DB_PASSWORD 取，避免把真实密钥写进代码库；
@@ -238,6 +243,57 @@ def delete_bad_rows(src: sqlite3.Connection, bad: List[Dict[str, Any]]) -> int:
     return n
 
 
+def load_failed_file(path: str) -> List[Dict[str, Any]]:
+    """读取上次同步落盘的失败清单。"""
+    if not os.path.exists(path):
+        return []
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def save_failed_file(path: str, failed: List[Dict[str, Any]]) -> None:
+    """把失败清单落盘，供下一轮「重试」或「删除」使用。"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(failed, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def select_failed_rows(
+    src: sqlite3.Connection, failed: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """按失败清单里的业务唯一键，从源库精确取出待重试的行。
+
+    返回的每项带 ``row``（sqlite3.Row）和 ``spec``，
+    供重试时**只**处理这几行，不触碰任何正常数据。
+    """
+    out: List[Dict[str, Any]] = []
+    for b in failed:
+        table = b.get("table")
+        spec = TABLES.get(table)
+        if not spec or "key_cols" not in b:
+            continue
+        where = " AND ".join(f'"{c}" = ?' for c in b["key_cols"])
+        # 显式列出需要的列 —— convert_row 按**列名**取值，
+        # 必须保证查询结果的列名与 spec["columns"] 一致。
+        cols = ", ".join(f'"{c}"' for c in spec["columns"])
+        try:
+            row = src.execute(
+                f'SELECT {cols} FROM "{table}" WHERE {where}', list(b["key_vals"])
+            ).fetchone()
+        except sqlite3.Error:
+            continue
+        if row is None:
+            continue
+        out.append({"table": table, "spec": spec, "row": row, "failed": b})
+    return out
+
+
 def convert_row(row: sqlite3.Row, spec: Dict[str, Any]) -> List[Any]:
     out: List[Any] = []
     for col in spec["columns"]:
@@ -271,8 +327,11 @@ def fetch_batches(
     sql = f"SELECT {cols} FROM {table}"
     if limit:
         sql += f" LIMIT {int(limit)}"
-    cur = src.execute(sql)
+    # ⚠️ row_factory 必须在 execute **之前**设置 —— sqlite3 的 cursor
+    # 在 execute 时就绑定了当时的 row_factory，事后再改连接属性
+    # 对已创建的 cursor 无效（表现为 convert_row 按列名取值报 IndexError）。
     src.row_factory = sqlite3.Row
+    cur = src.execute(sql)
     batch_rows: List[List[Any]] = []
     total = 0
     while True:
@@ -297,6 +356,7 @@ def sync_table(
     logger,
     limit: int = 0,
     failed: Optional[List[Dict[str, Any]]] = None,
+    failed_file: Optional[str] = None,
 ) -> int:
     from psycopg import sql
 
@@ -386,16 +446,118 @@ def sync_table(
                     except Exception as e2:  # noqa: BLE001
                         pg_conn.rollback()
                         pk = r[0] if r else None
+                        # 记录**业务唯一键**（与 ON CONFLICT 用的键一致），
+                        # 后续「重试」和「删除」都靠它精确定位这一行 ——
+                        # 只记 pk（首列）在 (category_fid, item_key) 这种
+                        # 复合键上会误伤同 item_key 的其它行。
+                        key_vals = [r[cols.index(c)] for c in conflict]
                         failed.append({
                             "table": table, "pk": pk,
+                            "key_cols": list(conflict),
+                            "key_vals": key_vals,
                             "error": f"{type(e2).__name__}: {str(e2)[:160]}",
                         })
                         logger(f"  {table}: ⚠️ 跳过失败行 pk={pk} —— "
                                f"{type(e2).__name__}: {str(e2)[:120]}")
-
+                        # 增量落盘：整轮同步可能跑十几分钟（甚至被 timeout 杀掉），
+                        # 失败清单必须**当场**写文件，否则一超时就全丢了，
+                        # 下一轮又会从头撞同一行。
+                        if failed_file:
+                            try:
+                                save_failed_file(failed_file, list(failed))
+                            except OSError:
+                                pass
     if not dry_run and total:
         logger(f"  {table}: 完成 {total:,} 条（耗时 {time.time()-started:.1f}s）")
     return total
+
+
+def retry_failed_rows(
+    pg_conn,
+    src: sqlite3.Connection,
+    failed: List[Dict[str, Any]],
+    logger,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """对失败清单里的行**逐条重试**一次同步。
+
+    返回 ``(仍然失败的清单, 已恢复成功的条数)``。
+    重试只针对清单里的行 —— 正常数据完全不受影响。
+    """
+    from psycopg import sql
+
+    still: List[Dict[str, Any]] = []
+    recovered = 0
+    targets = select_failed_rows(src, failed)
+    if not targets:
+        # 清单里的行在源库已不存在 → 无需重试（也算已恢复）
+        return still, 0
+
+    for t in targets:
+        table = t["table"]
+        spec = t["spec"]
+        cols = spec["columns"]
+        conflict = spec["conflict"]
+        raw = t["row"]
+        row = raw
+        vals = convert_row(row, spec)
+
+        conflict_sql = sql.SQL(", ").join(sql.Identifier(c) for c in conflict)
+        update_cols = [c for c in cols if c not in conflict]
+        if update_cols:
+            set_sql = sql.SQL(", ").join(
+                sql.SQL("{} = EXCLUDED.{}").format(sql.Identifier(c), sql.Identifier(c))
+                for c in update_cols
+            )
+            action = sql.SQL("DO UPDATE SET {}").format(set_sql)
+        else:
+            action = sql.SQL("DO NOTHING")
+        stmt = sql.SQL(
+            "INSERT INTO {} ({}) VALUES ({}) ON CONFLICT ({}) {}"
+        ).format(
+            sql.Identifier(table),
+            sql.SQL(", ").join(sql.Identifier(c) for c in cols),
+            sql.SQL(", ").join([sql.Placeholder()] * len(cols)),
+            conflict_sql,
+            action,
+        )
+        try:
+            with pg_conn.cursor() as cur:
+                cur.execute(stmt, vals)
+                pg_conn.commit()
+            recovered += 1
+            logger(f"  {table}: ✅ 重试成功 pk={t['failed'].get('pk')}")
+        except Exception as e:  # noqa: BLE001
+            pg_conn.rollback()
+            b = dict(t["failed"])
+            b["error"] = f"{type(e).__name__}: {str(e)[:160]}"
+            b["retried"] = True
+            still.append(b)
+            logger(f"  {table}: ❌ 重试仍失败 pk={t['failed'].get('pk')} —— "
+                   f"{type(e).__name__}: {str(e)[:120]}")
+    return still, recovered
+
+
+def delete_failed_rows(src: sqlite3.Connection, failed: List[Dict[str, Any]]) -> int:
+    """按失败清单删除源库中的行（**只删清单内的行**）。
+
+    定位同样用业务唯一键，绝不误伤正常数据。
+    """
+    n = 0
+    for b in failed:
+        key_cols = b.get("key_cols")
+        key_vals = b.get("key_vals")
+        if not key_cols or key_vals is None:
+            continue
+        where = " AND ".join(f'"{c}" = ?' for c in key_cols)
+        try:
+            cur = src.execute(
+                f'DELETE FROM "{b["table"]}" WHERE {where}', list(key_vals)
+            )
+            n += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        except sqlite3.Error:
+            continue
+    src.commit()
+    return n
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -410,6 +572,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="只检查并列出 PG 不接受的异常行（不写库）")
     p.add_argument("--delete-bad", action="store_true",
                    help="删除 PG 不接受的异常行（只删这些行）后退出")
+    p.add_argument("--failed-file", default=DEFAULT_FAILED_FILE,
+                   help="失败清单落盘路径（供重试/删除使用）")
+    p.add_argument("--retry-failed", action="store_true",
+                   help="只对上次失败的行重试一次同步（正常数据不受影响）")
+    p.add_argument("--delete-failed", action="store_true",
+                   help="重试后仍失败的行从源库删除（只删这些行）")
     args = p.parse_args(argv)
 
     import psycopg
@@ -454,6 +622,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     #: 收集所有失败行（表 + 主键 + 原因）→ 结束时汇总，
     #: 便于**精确定位**要清理的异常数据，而不是靠猜。
     all_failed: List[Dict[str, Any]] = []
+
+    # ---- 只重试失败清单里的行（正常数据完全不受影响）----
+    if args.retry_failed:
+        pending = load_failed_file(args.failed_file)
+        if not pending:
+            logger(f"✅ 失败清单为空，无需重试（{args.failed_file}）")
+            return 0
+        logger(f"载入失败清单 {len(pending)} 条，开始**逐条重试**（正常数据不受影响）")
+        with psycopg.connect(**dsn) as pg:
+            still, recovered = retry_failed_rows(pg, src, pending, logger)
+        logger(f"重试结果：恢复 {recovered} 条，仍失败 {len(still)} 条")
+        save_failed_file(args.failed_file, still)
+        if still:
+            logger("仍失败的清单已写回 " + args.failed_file)
+            for b in still:
+                logger(f"    {b['table']} pk={b['pk']}  {b['error']}")
+            if args.delete_failed:
+                n = delete_failed_rows(src, still)
+                logger(f"已删除 {n} 条重试后仍失败的记录（仅清单内的行）")
+                save_failed_file(args.failed_file, [])
+                logger("✅ 失败清单已清空")
+            else:
+                logger("  用 --delete-failed 可删除这些仍失败的记录")
+        return 0
+
     with psycopg.connect(**dsn) as pg:
         for t in wanted:
             spec = TABLES[t]
@@ -463,7 +656,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 pg_count = cur.fetchone()[0]
             logger(f"  {t}: 源 {src_count:,} 行 / 目标现有 {pg_count:,} 行")
             sync_table(pg, src, t, spec, args.batch, args.dry_run, args.truncate,
-                       logger, args.limit, failed=all_failed)
+                       logger, args.limit, failed=all_failed,
+                       failed_file=args.failed_file)
             with pg.cursor() as cur:
                 cur.execute(f"SELECT COUNT(*) FROM {t}")
                 after = cur.fetchone()[0]
@@ -471,12 +665,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     src.close()
     print("同步完成。" if not args.dry_run else "dry-run 完成（未写库）。")
+
+    # 失败清单**落盘**，下一轮可针对性重试/删除，避免反复撞同一行。
+    save_failed_file(args.failed_file, all_failed)
     if all_failed:
         logger("")
         logger(f"⚠️ 本次同步共 {len(all_failed)} 条记录失败（明细如下）：")
         for f in all_failed:
             logger(f"    {f['table']} pk={f['pk']}  {f['error']}")
-        logger("  用 --delete-failed 可删除这些异常记录后重试同步")
+        logger(f"  失败清单已写入 {args.failed_file}")
+        logger("  用 --retry-failed 重试这些行；"
+               "重试后仍失败可用 --retry-failed --delete-failed 删除")
+    else:
+        logger(f"✅ 本次同步无失败记录（清单已清空：{args.failed_file}）")
     return 0
 
 
