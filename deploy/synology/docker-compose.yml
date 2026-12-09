@@ -59,6 +59,16 @@ services:
       # 导致库里 10-21 加密的 S3 Secret / 账号池 Cookie 解不开（Invalid signature）。
       # 固定成当初加密用的 key（本地 data/.cookie_key），一次性修好解密。
       COOKIE_ENC_KEY: ${COOKIE_ENC_KEY:-}
+      # ---- 草榴社區抓取（HTTP 直连）----
+      # 草榴已统一改成 HTTP 直连（不再用 CDP/浏览器），但直连需要登录态 cookie
+      # （主要是 Cloudflare 的 cf_clearance，没有它直连会被 403 拦）。
+      # 三个来源，优先级从高到低：
+      #   1) 本环境变量（容器内标准做法，与小红书的 COOKIES 对齐）；
+      #   2) 挂载进容器的 data/t66y/cookies.json（tools/t66y_export_cookies.py 导出）；
+      #   3) 仅年龄门禁 cookie ismob=0（只能访问游客可见的板块）。
+      T66Y_COOKIES: ${T66Y_COOKIES:-}
+      # 站点 robots.txt 声明 Request-rate: 1/10 —— 别调小，否则会被限流。
+      T66Y_REQUEST_INTERVAL: ${T66Y_REQUEST_INTERVAL:-10}
       CRAWLER_SERVICE_NAME: mediacrawler-crawler
       LIBRARY_SERVICE_NAME: mediacrawler-library
       CRAWLER_BASE_URL: http://crawler:8001
@@ -123,6 +133,16 @@ services:
       # 导致库里 10-21 加密的 S3 Secret / 账号池 Cookie 解不开（Invalid signature）。
       # 固定成当初加密用的 key（本地 data/.cookie_key），一次性修好解密。
       COOKIE_ENC_KEY: ${COOKIE_ENC_KEY:-}
+      # ---- 草榴社區抓取（HTTP 直连）----
+      # 草榴已统一改成 HTTP 直连（不再用 CDP/浏览器），但直连需要登录态 cookie
+      # （主要是 Cloudflare 的 cf_clearance，没有它直连会被 403 拦）。
+      # 三个来源，优先级从高到低：
+      #   1) 本环境变量（容器内标准做法，与小红书的 COOKIES 对齐）；
+      #   2) 挂载进容器的 data/t66y/cookies.json（tools/t66y_export_cookies.py 导出）；
+      #   3) 仅年龄门禁 cookie ismob=0（只能访问游客可见的板块）。
+      T66Y_COOKIES: ${T66Y_COOKIES:-}
+      # 站点 robots.txt 声明 Request-rate: 1/10 —— 别调小，否则会被限流。
+      T66Y_REQUEST_INTERVAL: ${T66Y_REQUEST_INTERVAL:-10}
       CRAWLER_SERVICE_NAME: mediacrawler-crawler
       LIBRARY_SERVICE_NAME: mediacrawler-library
       # 关键：网关把 /crawler/** 转发到这里，必须是容器服务名，不能是 127.0.0.1

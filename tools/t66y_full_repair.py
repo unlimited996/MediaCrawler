@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 """草榴详情层**全量回填**：把正文为空 / 磁力为空的帖子全部重抓一遍。
 
-📌 通道选择：**HTTP 直连优先**（本工具默认），CDP 作为备用。
+📌 通道选择：**只用 HTTP 直连**，**不使用 CDP**。
 
     实测对照（2026-12-07）：
       * 20:25 站点限流期：HTTP 直连 403、CDP 200 → 当时误判为「HTTP 被针对拦截」；
       * 20:47 冷却恢复后：HTTP 直连**已修复 96 条/批、0.48 条/s**，完全正常。
     → 之前的 403 是**限流冷却期的临时状态**，不是永久的特征拦截。
 
+    为什么统一走 HTTP 直连（2026-12-09 定）：
+      * CDP 走浏览器加载完整页面 + JS + CSS + 图片，资源请求数是 HTTP 直连的
+        10~50 倍，**更容易触发站点限流**；
+      * 容器 / 镜像内**没有浏览器、没有远程调试端口**，CDP 根本跑不起来；
+        统一成 HTTP 直连才能保证**本地与镜像内行为一致**；
+      * 登录态通过 **cookie** 解决（复用小红书的「登录一次 → 导出 cookie → 之后
+        全程直连」方案），不依赖浏览器渲染。
+
     速率对比（同样低并发下）：
       HTTP 直连  0.48 条/s（每条只取 HTML，站点权重低）
-      CDP        0.10~0.17 条/s（每条要加载完整页面 + JS + CSS + 图片，
-                  实际资源请求数是 HTTP 的 10~50 倍，更容易触发限流）
-    → **HTTP 直连更快且更可持续**，本站优先用它；
-      CDP 仅在 HTTP 确实拿不到（长期 403）时作为兜底
-      （`--cdp-fallback` 开启，或用 tools/t66y_enrich_content 单独跑）。
 
 用途
 ----
@@ -29,8 +32,9 @@
   用**共享连接**的 httpx 客户端 + 年龄门禁 cookie，比 CDP 每次开/关标签页
   轻得多，能开到几十并发 → 12 万条从「按天」变成「按小时」。
   （门禁 cookie 与 UA 直接复用 T66yClient 的实现，不重写。）
-* **CDP 兜底**：纯静态 htm_data 路径有些帖子 HTTP 会 404
-  （实测 tid=7536112），这些回退到 CDP 浏览器通道补。
+* **静态路径兜底**：纯静态 htm_data 路径有些帖子 HTTP 会 404
+  （实测 tid=7536112），这些改用**动态 read.php** 路径再取一次
+  （同样是 HTTP 直连，不涉及浏览器）。
 * **限流自适应**：403 是 IP 级且间歇性放行，撞上就整体降速 + 退避，
   恢复后再爬回来；不会因此丢条目（未落库的条目断点仍在）。
 * **跑到完成自动停止**：循环直到「没有待补采的条目」为止，中途不退出。
@@ -305,6 +309,8 @@ class HttpFetcher:
                  min_interval: float = 0.0) -> None:
         self.concurrency = max(1, concurrency)
         self.max_concurrency = max(1, max_concurrency)
+        #: 站点根地址（read.php 兜底要用）
+        self.base_url = t66y_config.T66Y_BASE_URL.rstrip("/")
         #: **全局最小请求间隔**（秒）：两次请求之间的最小间隔，
         #: 跨所有 worker 生效（不是每个 worker 各自限速）。
         #: 低速抓取的核心 —— 站点是 IP 级配额，高频即使没立刻 403 也会
@@ -337,11 +343,16 @@ class HttpFetcher:
     async def __aenter__(self) -> "HttpFetcher":
         import httpx
 
+        # cookie 统一走 http_session 的解析逻辑（环境变量 → 持久化文件 →
+        # 仅年龄门禁），与列表层抓取**用同一套登录态**，避免两边行为不一致。
+        from media_platform.t66y.http_session import T66yHttpSession
+
+        cookies = T66yHttpSession().resolve_cookies(allow_browser=False)
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(40.0, connect=15.0),
             follow_redirects=True,
             headers=self._helper._headers(),
-            cookies=self._helper.cookies,
+            cookies=cookies,
             verify=False,
             limits=httpx.Limits(
                 max_connections=self.concurrency + 6,
@@ -399,8 +410,15 @@ class HttpFetcher:
                 self.stats["err"] += 1
                 return "", f"请求异常 {type(e).__name__}"
             if r.status_code == 404:
+                # 静态路径 htm_data/... 不存在时，退到**动态 read.php** 路径。
+                # ⚠️ 这里**不再回退 CDP**：CDP 走浏览器加载完整页面，资源请求数是
+                #    HTTP 直连的 10~50 倍，更容易触发限流；而且容器/镜像内没有
+                #    浏览器，CDP 根本跑不起来（本地与镜像行为必须一致）。
+                html, err = await self._fetch_via_read_php(url)
+                if html:
+                    return html, ""
                 self.stats["http404"] += 1
-                return "", "HTTP 404（静态路径不可直连，需 CDP 兜底）"
+                return "", err or "HTTP 404（静态路径不存在，且 read.php 兜底也没拿到）"
             if r.status_code == 403:
                 self.stats["403"] += 1
                 self.on_rate_limited()
@@ -431,6 +449,42 @@ class HttpFetcher:
             self.on_success()
             return html, ""
 
+    async def _fetch_via_read_php(self, url: str) -> Tuple[str, str]:
+        """静态路径 404 时，用**动态 read.php** 路径再试一次（纯 HTTP 直连）。
+
+        站点的帖子详情有两条 URL 形态：
+          * 静态：htm_data/<YYMM>/<fid>/<tid>.html（部分帖子不存在 → 404）
+          * 动态：read.php?tid=<tid>（服务端渲染，永远存在）
+        动态路径会 302 到静态路径；静态不存在时 read.php 会返回
+        「论坛提示」页（无正文），这时按失败处理。
+
+        返回 (html, 错误原因)；html 为空串表示没拿到。
+        """
+        import re
+
+        m = re.search(r"/(\d+)\.html(?:$|\?)", url or "")
+        if not m:
+            return "", ""
+        tid = m.group(1)
+        read_url = f"{self.base_url}/read.php?tid={tid}"
+        try:
+            r = await self.client.get(read_url)
+        except Exception as e:  # noqa: BLE001
+            return "", f"请求异常 {type(e).__name__}"
+        if r.status_code != 200:
+            return "", f"read.php 返回 HTTP {r.status_code}"
+        html = r.text
+        if is_forbidden(html):
+            self.stats["403"] += 1
+            self.on_rate_limited()
+            return "", "read.php 被站点限流（403）"
+        # 「论坛提示」页 = 该帖游客无权访问/已删除（认证板块常见），
+        # 不是限流，按「拿不到正文」处理，不触发退避。
+        if "tpc_content" not in html and "提示信息" in html:
+            return "", "read.php 返回论坛提示页（帖子无权访问或已删除）"
+        self.on_success()
+        return html, ""
+
 
 # ---------------------------------------------------------------------------
 # 主流程
@@ -440,8 +494,6 @@ class Repairer:
         self.args = args
         self.http = HttpFetcher(args.concurrency, args.max_concurrency,
                                  args.min_interval)
-        self.cdp = None
-        self.cdp_session = None
         self.done = 0
         self.repaired = 0
         self.failed: Dict[str, int] = {}
@@ -468,41 +520,12 @@ class Repairer:
                 self.rate_limited = True
                 self._fail(err)
                 return
-            # 404 / 其它 → 交给 CDP 兜底（可关闭：主阶段纯 HTTP 跑满，
-            # 最后再统一用 CDP 补 HTTP 拿不到的那批，避免每条失败都拖 10s）
-            if not self.args.cdp_fallback:
-                self._fail(err)
-                return
-            ok = await self._repair_via_cdp(rec)
-            if ok is None:
-                self._fail(err)
-            elif ok is False:
-                self._fail("CDP 兜底后仍失败")
+            # 404 / 其它 → **纯 HTTP 直连**已经试过 read.php 兜底了，
+            # 这里没有 CDP 可退（也**不允许**退 —— CDP 更容易触发限流，
+            # 且容器/镜像内没有浏览器，本地与镜像行为必须一致）。
+            self._fail(err)
             return
         await self._persist(rec, html)
-
-    async def _repair_via_cdp(self, rec: Dict[str, Any]) -> Optional[bool]:
-        """CDP 兜底：HTTP 拿不到的静态路径帖。"""
-        try:
-            if self.cdp_session is None:
-                from media_platform.t66y.cdp_crawler import CdpBrowserSession
-
-                self.cdp_session = CdpBrowserSession(
-                    connect_existing=t66y_config.T66Y_CDP_CONNECT_EXISTING,
-                    nav_timeout=t66y_config.T66Y_CDP_NAV_TIMEOUT,
-                )
-                await self.cdp_session.start()
-            html = await self.cdp_session.fetch_html(
-                rec["source_url"], wait_selector="div.tpc_content", isolated=True
-            )
-            if is_forbidden(html):
-                self.rate_limited = True
-                return False
-            await self._persist(rec, html)
-            return True
-        except Exception as e:  # noqa: BLE001
-            self._fail(f"CDP 兜底失败 {type(e).__name__}")
-            return False
 
     async def _persist(self, rec: Dict[str, Any], html: str) -> None:
         detail = parse_thread_page(html, rec["source_url"], int(rec["item_key"]))
@@ -662,11 +685,6 @@ class Repairer:
                     await asyncio.sleep(self.args.pause)
         finally:
             await self.http.__aexit__()
-            if self.cdp_session is not None:
-                try:
-                    await self.cdp_session.stop()
-                except Exception:  # noqa: BLE001
-                    pass
         self.report(total_pending, time.time() - started)
         return 0
 
@@ -764,10 +782,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                    help="撞限流退避上限（秒）。探测间隔决定「站点放行后多久被发现」"
                         "，请求量 = 3 个/退避周期，300s 仍是 0.01 req/s 的极低频")
     p.add_argument("--boards", type=str, default="", help="限定板块 fid")
-    p.add_argument("--cdp-fallback", action="store_true", default=True,
-                   help="HTTP 失败时用 CDP 兜底（默认开；--no-cdp-fallback 关闭）")
-    p.add_argument("--no-cdp-fallback", dest="cdp_fallback", action="store_false",
-                   help="主阶段不做 CDP 兜底（留到最后统一补）")
     args = p.parse_args(argv)
     if args.status:
         show_status()

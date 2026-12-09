@@ -288,18 +288,26 @@ ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 
 # -----------------------------------------------------------------------------
-# Stage 6：草榴社區 CDP 抓取用的 Playwright（library 镜像）
+# Stage 6：草榴社區 **HTTP 直连** 抓取（library 镜像）
 #
-# 为什么 library 也要装：t66y 的 CDP 抓取链路（media_platform/t66y）由
-# **library 进程里的定时任务**执行（build_crawler_command 走
-# tools/t66y_cdp_cli），它 import playwright.async_api —— 缺这个包
-# 子进程会直接 ImportError 秒退。crawler 镜像本来就有（requirements-crawler.txt），
-# 这里只给 library 补上。
+# ⚠️ 2026-12-09 变更：**不再安装 Playwright / Chromium**。
 #
-# 浏览器内核：playwright install --with-deps chromium 会连同系统库一起装齐
-# （与 crawler-runtime 阶段用同一条命令，避免两套依赖清单漂移）。
-# 不装内核时，CDP 模式连不上本机已开远程调试的浏览器 —— 自启降级路径会失效。
-# 用 PLAYWRIGHT_BROWSERS_PATH 固定到 /ms-playwright，避免落到 /root。
+#   草榴抓取已统一改成 **HTTP 直连**（media_platform/t66y/http_session.py）：
+#     * CDP 走浏览器加载完整页面 + JS + CSS + 图片，资源请求数是 HTTP 直连的
+#       10~50 倍，**更容易触发站点限流**（站点 robots.txt 声明 1/10）；
+#     * 容器/镜像内**没有浏览器、没有远程调试端口**，CDP 根本跑不起来 ——
+#       统一成 HTTP 直连才能保证**本地与镜像内行为完全一致**；
+#     * 登录态通过 **cookie** 解决（复用小红书的「登录一次 → 导出 cookie →
+#       之后全程直连」方案）：环境变量 `T66Y_COOKIES`，或挂载
+#       `data/t66y/cookies.json`。
+#
+#   代码侧已配套改造：`cdp_crawler` 对 playwright 改成**惰性导入**，
+#   HTTP 直连路径完全不碰 playwright（只有本机的
+#   `tools/t66y_export_cookies.py` 导 cookie 时才会用到）。
+#
+#   下面的 Playwright 段保留给**需要浏览器的其它平台**（xhs 扫码登录等），
+#   草榴本身不再需要。
+# -----------------------------------------------------------------------------
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ARG PIP_INDEX_URL=
 ARG PLAYWRIGHT_BROWSER=chromium

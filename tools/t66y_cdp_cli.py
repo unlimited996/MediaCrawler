@@ -1,16 +1,26 @@
 # -*- coding: utf-8 -*-
-"""草榴社區 CDP 浏览器抓取 —— 命令行入口。
+"""草榴社區抓取 —— 命令行入口（**HTTP 直连**，不使用 CDP/浏览器）。
 
 用法（在项目根目录执行）：
-    python -m tools.t66y_cdp_cli                       # 抓所有分类（CDP 浏览器）
+    python -m tools.t66y_cdp_cli                       # 抓所有分类
     python -m tools.t66y_cdp_cli --boards 21,2         # 只抓指定分类
     python -m tools.t66y_cdp_cli --max-categories 3 --max-items 5
     python -m tools.t66y_cdp_cli --list-only           # 只抓列表层（不抓正文，快）
     python -m tools.t66y_cdp_cli --export data/t66y/cdp_records.json
 
-与 `tools/t66y_cli.py`（HTTP 直连增量爬虫）是两条独立链路：
-  * t66y_cli      —— httpx 直连，按断点做增量追加；
-  * t66y_cdp_cli  —— 驱动本机浏览器（CDP），抓到的结果落 t66y_cdp_* 表。
+⚠️ **不再使用 CDP**（2026-12-09）：
+    * CDP 走浏览器加载完整页面 + JS + CSS + 图片，资源请求数是 HTTP 直连的
+      10~50 倍，**更容易触发站点限流**（站点 robots.txt 声明 1/10）；
+    * 容器 / 镜像内没有浏览器、没有远程调试端口，CDP 根本跑不起来；
+      统一走 HTTP 直连才能保证**本地与镜像内行为一致**。
+    登录态通过 cookie 解决（与小红书同一套方案）：
+      环境变量 `T66Y_COOKIES`，或 `data/t66y/cookies.json`
+      （用 `python -m tools.t66y_export_cookies` 从浏览器导出一次）。
+
+与 `tools/t66y_cli.py`（HTTP 直连增量爬虫）的区别：
+    两者都用 HTTP 直连，但落库表不同：
+      * t66y_cli      → t66y_* 表（帖子/楼层级结构）；
+      * t66y_cdp_cli  → t66y_cdp_* 表（板块/帖子级结构，前端在用）。
 """
 from __future__ import annotations
 
@@ -49,9 +59,30 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="从翻页断点续抓（t66y_cdp_category.last_page）；"
                         "全量抓取必备：中断后从上次位置继续，不从头翻")
     p.add_argument("--headless", action="store_true", help="自启浏览器时无头运行")
+    p.add_argument("--cookies", type=str, default="",
+                   help="额外的 cookie（'a=1; b=2'）。不传则按 "
+                        "环境变量 T66Y_COOKIES → data/t66y/cookies.json → "
+                        "年龄门禁 cookie 的顺序自动解析")
+    p.add_argument("--request-interval", type=float, default=None,
+                   help="两次请求之间的最小间隔（秒）。默认取配置 "
+                        "T66Y_REQUEST_INTERVAL（robots.txt 要求 1/10，别调小）")
     p.add_argument("--export", type=str, default="",
                    help="抓取结束后把结果导出到该 JSON 路径")
     return p.parse_args(argv)
+
+
+def _parse_cookie_str(raw: str) -> dict:
+    """解析 "a=1; b=2" 形式的 cookie 串。"""
+    out = {}
+    for part in (raw or "").split(";"):
+        part = part.strip()
+        if not part or "=" not in part:
+            continue
+        name, _, value = part.partition("=")
+        name = name.strip()
+        if name:
+            out[name] = value.strip()
+    return out
 
 
 async def run(args: argparse.Namespace) -> int:
@@ -76,12 +107,17 @@ async def run(args: argparse.Namespace) -> int:
         resume=args.resume,
         incremental=args.incremental,
         enrich_limit=args.enrich_limit,
+        cookies=_parse_cookie_str(args.cookies) or None,
+        request_interval=args.request_interval,
     )
     try:
         stats = await crawler.start()
     except CdpUnavailableError as e:
         print(f"[t66y-cdp] 抓取中止：{e}", file=sys.stderr)
         return 2
+    except Exception as e:  # noqa: BLE001
+        print(f"[t66y-cdp] 抓取失败：{type(e).__name__}: {e}", file=sys.stderr)
+        return 1
 
     print(json.dumps(stats.to_dict(), ensure_ascii=False, indent=2))
 

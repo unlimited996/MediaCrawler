@@ -24,10 +24,9 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, TYPE_CHECKING
 
 from tools import utils
-from tools.cdp_browser import CDPBrowserManager
 
 from config import t66y_config
 
@@ -43,6 +42,26 @@ from .parser import (
     strip_tags,
 )
 from .field import Board, ThreadDetail, ThreadItem
+
+if TYPE_CHECKING:  # pragma: no cover —— 仅类型标注用，运行时不导入
+    from tools.cdp_browser import CDPBrowserManager
+
+
+def _cdp_manager():
+    """**惰性**构造 CDPBrowserManager。
+
+    ⚠️ 为什么必须惰性：`tools.cdp_browser` 在**模块级** import playwright，
+    而 playwright 只在**真正要用浏览器**时才需要。
+    现在抓取内容统一走 HTTP 直连（见 http_session.py），
+    所以容器/镜像内**不必**安装 playwright 与 Chromium —— 镜像更小、启动更快，
+    且本地与镜像内行为完全一致。
+
+    只有「从浏览器导出 cookie」这一步才会走到这里（tools/t66y_export_cookies.py，
+    本机专用，容器内不需要）。
+    """
+    from tools.cdp_browser import CDPBrowserManager
+
+    return CDPBrowserManager()
 
 
 @dataclass
@@ -160,7 +179,7 @@ class CdpBrowserSession:
         self.nav_timeout = nav_timeout
         #: 连不上用户浏览器时，是否自己拉起一个（CDP 模式下推荐开启）
         self.allow_self_launch = allow_self_launch
-        self.manager: Optional[CDPBrowserManager] = None
+        self.manager: Optional["CDPBrowserManager"] = None
         self.context = None
         self._pw = None
         self._pw_ctx = None
@@ -305,7 +324,7 @@ class CdpBrowserSession:
                     continue
                 if not contexts:
                     contexts = [await browser.new_context()]
-                self.manager = CDPBrowserManager()
+                self.manager = _cdp_manager()
                 self.manager.browser = browser
                 self.manager.browser_context = contexts[0]
                 self.manager.debug_port = self.port
@@ -370,7 +389,7 @@ class CdpBrowserSession:
         if not launcher.wait_for_browser_ready(port, timeout=60):
             raise RuntimeError(f"自启浏览器在 60s 内未就绪（端口 {port}）")
 
-        self.manager = CDPBrowserManager()
+        self.manager = _cdp_manager()
         self.manager.launcher = launcher
         self.manager.debug_port = port
         self.manager.connect_existing = True
@@ -474,7 +493,7 @@ class CdpBrowserSession:
                     except Exception:  # noqa: BLE001
                         pass
                     continue
-                self.manager = CDPBrowserManager()
+                self.manager = _cdp_manager()
                 self.manager.browser = browser
                 self.manager.browser_context = contexts[0]
                 self.manager.debug_port = port
@@ -729,6 +748,8 @@ class T66yCdpCrawler:
         max_page_repeat: int = 3,
         detail_timeout: float = 90.0,
         store=None,
+        cookies: Optional[Dict[str, str]] = None,
+        request_interval: Optional[float] = None,
     ) -> None:
         self.base_url = t66y_config.T66Y_BASE_URL
         self.board_fids = list(board_fids) if board_fids else None
@@ -765,27 +786,38 @@ class T66yCdpCrawler:
         self._interval_lock = asyncio.Lock()
         self.stats = CdpCrawlStats()
         self._store = store
-        self._session: Optional[CdpBrowserSession] = None
+        self._session: Optional[Any] = None
+        #: HTTP 直连用的额外 cookie（登录态）。**不使用浏览器**，
+        #: cookie 来自环境变量 / 持久化文件 / 显式传入。
+        self._extra_cookies: Dict[str, str] = dict(cookies or {})
+        #: HTTP 直连的全局最小请求间隔（秒）；None → 用配置默认值
+        self.request_interval: Optional[float] = request_interval
 
     # ------------------------------------------------------------------
     async def start(self) -> CdpCrawlStats:
-        """跑完一轮 CDP 抓取（自建 session，用完即销）。
+        """跑完一轮抓取（**HTTP 直连**，自建 session，用完即销）。
 
-        ⚠️ 一个进程里**只能调一次**：`session.stop()` 会关闭 Playwright driver，
-        第二次 start() 可能拿到已失效的 driver
-        （`Connection closed while reading from the driver`）。
+        ⚠️ **不再使用 CDP**：
+          * CDP 走浏览器加载完整页面 + JS + CSS + 图片，资源请求数是
+            HTTP 直连的 10~50 倍，**更容易触发站点限流**；
+          * 容器/镜像内没有浏览器、没有远程调试端口，CDP 根本跑不起来
+            —— 统一走 HTTP 直连才能保证**本地与镜像内行为一致**。
+          * 需要登录态时只从「浏览器导出 cookie」这一步借力（可选、一次性），
+            抓取本身全程 httpx 直连，**任何情况下都不回退 CDP**。
+
+        ⚠️ 一个进程里**只能调一次**：`session.stop()` 会关闭连接池，
+        第二次 start() 可能拿到已失效的连接。
         要在同一个进程里跑多轮，请改用 `crawl_boards()` +
         外部自建并复用的 session（见 tools/t66y_full_crawl.py）。
         """
+        from .http_session import T66yHttpSession
         from .store_cdp import T66yCdpStore
 
         store = self._store or T66yCdpStore()
-        session = CdpBrowserSession(
-            host=t66y_config.T66Y_CDP_HOST,
-            port=t66y_config.T66Y_CDP_PORT,
-            headless=t66y_config.T66Y_CDP_HEADLESS,
-            connect_existing=t66y_config.T66Y_CDP_CONNECT_EXISTING,
-            nav_timeout=t66y_config.T66Y_CDP_NAV_TIMEOUT,
+        session = T66yHttpSession(
+            base_url=self.base_url,
+            request_interval=self.request_interval or None,
+            cookies=self._extra_cookies or None,
         )
         self._session = session
         try:
@@ -813,7 +845,7 @@ class T66yCdpCrawler:
 
     async def enrich_missing_content(
         self,
-        session: CdpBrowserSession,
+        session: Any,
         store,
         *,
         batch: int = 100,
@@ -954,7 +986,7 @@ class T66yCdpCrawler:
         return done
 
     async def _shard_worker(
-        self, session: CdpBrowserSession, store, shard, page_interval: float,
+        self, session: Any, store, shard, page_interval: float,
         progress_cb=None, counter: Optional[Dict[str, int]] = None,
     ) -> Tuple[int, Optional[Exception]]:
         """并发补采的一个分片（串行处理自己那批）。"""
@@ -1042,7 +1074,7 @@ class T66yCdpCrawler:
             self._ok_streak = 0
             self.page_interval = min(self._adaptive_max, self.page_interval * 2 + 1)
 
-    async def crawl_boards(self, session: CdpBrowserSession, store) -> CdpCrawlStats:
+    async def crawl_boards(self, session: Any, store) -> CdpCrawlStats:
         """用**已有 session** 跑一轮（不建也不销 session）。
 
         供长任务在同一进程里反复调用：session 只建一次，
@@ -1068,7 +1100,7 @@ class T66yCdpCrawler:
         return self.stats
 
     # ------------------------------------------------------------------
-    async def discover_categories(self, session: CdpBrowserSession, store) -> List[Board]:
+    async def discover_categories(self, session: Any, store) -> List[Board]:
         """首页 → 原始分类（板块）。"""
         html = await session.fetch_html(
             f"{self.base_url}/index.php", wait_selector="tr.tr3.f_one"
@@ -1131,7 +1163,7 @@ class T66yCdpCrawler:
         return result
 
     async def crawl_category(
-        self, session: CdpBrowserSession, store, board: Board
+        self, session: Any, store, board: Board
     ) -> None:
         """抓一个分类：翻页 → 帖子列表 → 详情 → 落库。
 
@@ -1359,7 +1391,7 @@ class T66yCdpCrawler:
         )
 
     async def _crawl_item(
-        self, session: CdpBrowserSession, store, board: Board, item: ThreadItem,
+        self, session: Any, store, board: Board, item: ThreadItem,
         db=None, isolated: bool = False,
     ) -> None:
         """抓单条：详情页正文 → 落库（去重）。

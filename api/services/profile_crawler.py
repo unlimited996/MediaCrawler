@@ -273,11 +273,14 @@ def build_crawler_command(task: Dict[str, Any]) -> List[str]:
 
 
 def _build_t66y_command(task: Dict[str, Any]) -> List[str]:
-    """构造草榴社區 CDP 抓取命令。
+    """构造草榴社區抓取命令（**HTTP 直连**，不使用 CDP/浏览器）。
 
     解释器要用「能 import 项目依赖的那个」（API 进程本身可能不是项目
-    venv 起的，sys.executable 指向的解释器没有 httpx/sqlalchemy/playwright，
+    venv 起的，sys.executable 指向的解释器没有 httpx/sqlalchemy，
     子进程会秒退）—— 复用 api/routers/_python_exec.py 的解析逻辑。
+
+    ⚠️ 2026-12-09：草榴已统一改成 HTTP 直连（见 media_platform/t66y/http_session.py）。
+    容器/镜像内没有浏览器，CDP 跑不起来；而且 CDP 更容易触发站点限流。
     """
     from api.routers._python_exec import python_exe
 
@@ -306,6 +309,12 @@ def _build_t66y_command(task: Dict[str, Any]) -> List[str]:
     enrich = opts.get("enrich_limit")
     if enrich is not None:
         cmd.extend(["--enrich-limit", str(int(enrich))])
+    # 登录态 cookie：任务级配置优先，其次环境变量 T66Y_COOKIES
+    # （容器内标准做法，与小红书的 COOKIES 对齐），最后落到
+    # data/t66y/cookies.json（子进程内自动解析）。
+    cookies = opts.get("cookies") or os.environ.get("T66Y_COOKIES", "")
+    if cookies:
+        cmd.extend(["--cookies", str(cookies)])
     return cmd
 
 
