@@ -29,6 +29,39 @@ def _engine():
     return get_async_engine(resolve_config_db_type())
 
 
+#: 排序键别名 → 规范键。
+#:
+#: ⚠️ 前后端的排序值必须对得上：前端下拉框给的是 `publish`，
+#:    后端原来只认 `published` —— 不一致会让「按发布时间」静默变成
+#:    「按抓取时间」，页面顺序完全错乱且没有任何报错。
+#: 这里把常见写法统一收敛，未知值返回 ""（由调用方兜底为发帖时间倒序）。
+_SORT_ALIASES = {
+    "publish": "published",
+    "published": "published",
+    "publish_time": "published",
+    "published_at": "published",
+    "newest": "published",
+    "time": "published",
+    "crawled": "crawled",
+    "crawl": "crawled",
+    "crawled_at": "crawled",
+    "latest": "crawled",
+    "crawled_asc": "crawled_asc",
+    "oldest": "crawled_asc",
+    "reply": "reply",
+    "replies": "reply",
+    "reply_count": "reply",
+    "like": "like",
+    "likes": "like",
+    "like_count": "like",
+}
+
+
+def _normalize_sort(sort: Optional[str]) -> str:
+    """把前端传来的排序值归一化成后端规范键。"""
+    return _SORT_ALIASES.get((sort or "").strip().lower(), "")
+
+
 class T66yCdpStore:
     """CDP 抓取结果仓库。"""
 
@@ -454,7 +487,7 @@ class T66yCdpStore:
         tag_match: str = "any",
         start_time: Optional[datetime] = None,
         end_time: Optional[datetime] = None,
-        sort: str = "crawled",
+        sort: str = "published",
         page: int = 1,
         size: int = 20,
     ) -> Tuple[int, List[Dict[str, Any]]]:
@@ -464,8 +497,17 @@ class T66yCdpStore:
           * 关键词（标题/正文/摘要）
           * 发贴人（author 模糊匹配）
           * 标签（tags，any=任一命中 / all=同时满足）
-          * 时间范围（按**发帖时间** published_at，默认；sort=crawled 时才按抓取时间）
+          * 时间范围（按**发帖时间** published_at 默认；sort=crawled 时才按抓取时间）
           * 分组（cate_id，首页栏目）/ 分类（category_fid，板块）
+
+        ⚠️ 排序键口径（前端下拉框的值与后端必须一致）：
+          前端传 `publish`（按发布时间）/ `crawled`（按抓取时间）/
+          `reply`（按回复数）/ `like`（按点赞数），
+          而后端原来只认 `published` —— **前端传 publish 时会落进 else 分支，
+          按 crawled_at（抓取时间）排序**，页面第一页显示的是「最近抓到的」，
+          而不是「最新发布的」，两者完全不是一回事。
+          现在把别名统一收敛到一组规范键，并在末尾**兜底为发帖时间倒序**
+          （而不是落进抓取时间），保证「第一页最新、依次到最旧」。
         """
         q = select(T66yCdpItem)
         count_q = select(func.count(T66yCdpItem.id))
@@ -489,7 +531,9 @@ class T66yCdpStore:
             count_q = count_q.where(T66yCdpItem.author.like(f"%{author}%"))
         # 标签过滤放在 Python 侧做（见下方说明），这里不拼 SQL 条件
         # 时间范围默认按发帖时间（与小红书一致）
-        time_col = T66yCdpItem.crawled_at if sort == "crawled" else T66yCdpItem.published_at
+        sort_key = _normalize_sort(sort)
+        time_col = (T66yCdpItem.crawled_at if sort_key == "crawled"
+                    else T66yCdpItem.published_at)
         if start_time:
             q = q.where(time_col >= start_time)
             count_q = count_q.where(time_col >= start_time)
@@ -497,16 +541,36 @@ class T66yCdpStore:
             q = q.where(time_col <= end_time)
             count_q = count_q.where(time_col <= end_time)
 
-        if sort == "published":
-            order = (T66yCdpItem.published_ts.desc(), T66yCdpItem.id.desc())
-        elif sort == "crawled_asc":
+        if sort_key == "published":
+            # published_ts 是**秒级时间戳**（与站点一致，不受时区/精度影响），
+            # 比 published_at（本地时区 naive datetime）更适合做稳定排序；
+            # id.desc() 作为次级键，保证同一秒内的条目顺序**稳定**
+            # （否则分页时同一条可能同时出现在第 1、2 页）。
+            #
+            # ⚠️ nullslast() 不可省：列表层抓到的条目还没回填详情，
+            # published_ts 是 NULL（实测 PG 里 11 条）。PG/SQLite 的 DESC 默认
+            # 把 NULL 排在**最前**，那些没有发帖时间的条目会顶掉真正的最新帖，
+            # 让「第一页展示最新帖子」直接失效。NULLS LAST 把它们沉到末尾。
+            order = (
+                T66yCdpItem.published_ts.desc().nullslast(),
+                T66yCdpItem.id.desc(),
+            )
+        elif sort_key == "crawled_asc":
             order = (T66yCdpItem.crawled_at.asc(), T66yCdpItem.id.asc())
-        elif sort == "reply":
+        elif sort_key == "reply":
             order = (T66yCdpItem.reply_count.desc(), T66yCdpItem.id.desc())
-        elif sort == "like":
+        elif sort_key == "like":
             order = (T66yCdpItem.like_count.desc(), T66yCdpItem.id.desc())
-        else:
+        elif sort_key == "crawled":
             order = (T66yCdpItem.crawled_at.desc(), T66yCdpItem.id.desc())
+        else:
+            # 兜底：未知排序键 → **发帖时间倒序**（而不是抓取时间）。
+            # 「第一页最新帖、依次到最旧」是列表页的基本预期，
+            # 不能因为传了个没见过的 sort 值就悄悄换成抓取时间。
+            order = (
+                T66yCdpItem.published_ts.desc().nullslast(),
+                T66yCdpItem.id.desc(),
+            )
 
         if tags:
             # 标签过滤在 Python 侧做。
@@ -524,13 +588,23 @@ class T66yCdpStore:
                     matched.append(r)
             total = len(matched)
             page_rows = matched[(page - 1) * size: page * size]
-            return total, [self._item_dict(r) for r in page_rows]
+            s3_map = await self._s3_object_map(
+                session, [str(r.item_key) for r in page_rows]
+            )
+            return total, [
+                self._item_dict(r, s3_map.get(str(r.item_key))) for r in page_rows
+            ]
 
         total = (await session.execute(count_q)).scalar_one()
         rows = (await session.execute(
             q.order_by(*order).offset(max(0, (page - 1) * size)).limit(size)
         )).scalars().all()
-        return total, [self._item_dict(r) for r in rows]
+        s3_map = await self._s3_object_map(
+            session, [str(r.item_key) for r in rows]
+        )
+        return total, [
+            self._item_dict(r, s3_map.get(str(r.item_key))) for r in rows
+        ]
 
     async def group_by_category(
         self, session: AsyncSession
@@ -625,7 +699,11 @@ class T66yCdpStore:
         row = (await session.execute(
             select(T66yCdpItem).where(T66yCdpItem.id == item_id)
         )).scalar_one_or_none()
-        return self._item_dict(row) if row is not None else None
+        if row is None:
+            return None
+        # 图片的 S3 地址走标准链路（media_attachment → media_backup）
+        s3_map = await self._s3_object_map(session, [str(row.item_key)])
+        return self._item_dict(row, s3_map.get(str(row.item_key)))
 
     async def count_items(self, session: AsyncSession) -> Dict[str, int]:
         total = (await session.execute(
@@ -644,17 +722,98 @@ class T66yCdpStore:
         }
 
     @staticmethod
-    def _item_dict(r: T66yCdpItem) -> Dict[str, Any]:
-        # 图片：优先用 S3 备份路径，**没有备份的才回落原站 CDN URL**。
-        # 这样「图片入 S3」可以后置 —— 备份任务跑完后前端自动切到 S3，
-        # 没备份的帖子也照样能显示图（原站 CDN 实测无防盗链，直连 200）。
+    async def _s3_object_map(
+        session: AsyncSession, item_keys: Sequence[str]
+    ) -> Dict[str, Dict[str, str]]:
+        """查这批帖子的图片在 S3 里的对象键：{item_key: {原站URL: object_key}}。
+
+        ⚠️ 走的是**与其它平台完全一致的标准链路**（照抄 xhs 的做法）：
+            media_attachment(target_type='t66y', target_id=item_key, source_url)
+              → media_backup(media_id, object_key, status='uploaded')
+        而不是 t66y 自己那套「把映射表塞进 raw_json.s3_images」的旁路 ——
+        旁路要靠额外的回写脚本同步，一旦漏跑就展示不出 S3 地址
+        （实测 114,340 个有图帖子里只有 7,532 个有 s3_images 映射）。
+
+        返回 {item_key: {source_url: object_key}}。
+        """
+        if not item_keys:
+            return {}
+        from sqlalchemy import select
+
+        from database.models_v2 import MediaAttachment, MediaBackup
+
+        # ⚠️ media_attachment.target_id 是 **BigInteger**，而
+        #    t66y_cdp_item.item_key 是 **字符串**（站点的 tid）——
+        #    直接用字符串 IN 会报 `operator does not exist: bigint = character varying`。
+        #    这里统一转成 int 再查；非数字的 item_key 直接跳过。
+        keys: List[int] = []
+        for k in item_keys:
+            try:
+                keys.append(int(str(k)))
+            except (TypeError, ValueError):
+                continue
+        if not keys:
+            return {}
+        rows = (await session.execute(
+            select(
+                MediaAttachment.target_id,
+                MediaAttachment.source_url,
+                MediaBackup.object_key,
+            )
+            .join(MediaBackup, MediaBackup.media_id == MediaAttachment.id)
+            .where(
+                MediaAttachment.target_type == "t66y",
+                MediaAttachment.target_id.in_(keys),
+                MediaBackup.status == "uploaded",
+                MediaBackup.object_key.is_not(None),
+            )
+        )).all()
+        out: Dict[str, Dict[str, str]] = {}
+        for target_id, source_url, object_key in rows:
+            if not source_url or not object_key:
+                continue
+            out.setdefault(str(target_id), {})[source_url] = object_key
+        return out
+
+    @staticmethod
+    def _item_dict(r: T66yCdpItem,
+                   s3_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        # 图片：**优先用 S3 备份地址，原站 CDN 地址仅作为备用**。
+        #
+        # ⚠️ 为什么要拆成几个字段（而不是像以前那样把 S3 地址直接顶替进
+        #    image_urls）：
+        #   以前 `image_urls = [s3_map.get(u) or u for u in image_urls]` ——
+        #   S3 地址和原地址混在**同一个数组**里，前端无从判断某张图到底
+        #   是 S3 的还是原站的，也就无法「优先 S3、失败回落原地址」。
+        #   现在拆成：
+        #     image_urls        —— **展示用**（S3 优先，已转储的用 S3 路径）
+        #     image_urls_origin —— **原站地址**（始终保留，供回落/溯源）
+        #     image_s3_urls     —— 仅 S3 地址（已转储成功的那些）
+        #   前端按「S3 优先 + 加载失败回落原地址」渲染。
         raw = r.raw_json or {}
-        s3_map = {}
+        legacy_map: Dict[str, str] = {}
         if isinstance(raw, dict):
-            s3_map = raw.get("s3_images") or {}
-        images = list(r.image_urls or [])
-        if s3_map:
-            images = [s3_map.get(u) or u for u in images]
+            legacy_map = raw.get("s3_images") or {}
+        # 标准链路（media_backup 关联）优先，raw_json 里的历史映射兜底。
+        s3_map = {**(legacy_map or {}), **(s3_map or {})}
+        origin_images = [u for u in (r.image_urls or []) if u]
+        # ⚠️ media_backup.object_key 是**裸对象键**（如 emoji/image/xxx.jpg），
+        #    直接给前端当 URL 用会 404 —— 必须走与其它平台一致的
+        #    library_api('s3-backup/object/<key>') 拼成可访问路径。
+        #    （raw_json.s3_images 里存的是已经是完整路径，两种格式都要认。）
+        from api.service_paths import library_api
+
+        def _s3_url(obj_key: str) -> str:
+            if obj_key.startswith("http"):
+                return obj_key
+            if obj_key.startswith("/"):
+                return obj_key
+            return library_api(f"s3-backup/object/{obj_key}")
+
+        s3_images = [_s3_url(s3_map[u]) for u in origin_images if u in s3_map]
+        # 展示地址：有 S3 的用 S3，没有的暂时用原站（尚未转储）
+        display_images = [_s3_url(s3_map[u]) if u in s3_map else u
+                          for u in origin_images]
         return {
             "id": r.id,
             "item_key": r.item_key,
@@ -669,7 +828,12 @@ class T66yCdpStore:
             "tags": r.tags or [],
             "reply_count": r.reply_count or 0,
             "like_count": r.like_count or 0,
-            "image_urls": images,
+            # 展示用：S3 优先
+            "image_urls": display_images,
+            # 原站地址（备用，保留原样）
+            "image_urls_origin": origin_images,
+            # 已转储到 S3 的那部分（按原站顺序对应）
+            "image_s3_urls": s3_images,
             "source_url": r.source_url or "",
             "board_url": r.board_url or "",
             "source_site": r.source_site or "",

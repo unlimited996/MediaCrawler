@@ -53,6 +53,16 @@ async def _require_session():
 # ---------------------------------------------------------------------------
 # 总览
 # ---------------------------------------------------------------------------
+async def _run_status() -> Dict[str, Any]:
+    """抓取状态（供总览内联使用）。
+
+    ⚠️ 之前 overview 里直接调用了一个**从未定义**的 `_run_status()` →
+    NameError → /api/t66y/cdp/overview 直接 500（总览页打不开）。
+    这里复用下面 crawl_status 的实现，别再出现两套口径。
+    """
+    return await crawl_status()
+
+
 @router.get("/overview")
 async def overview():
     """总览统计。"""
@@ -67,7 +77,7 @@ async def overview():
             **stats,
             "group_count": len(groups),
             "top_groups": sorted(groups, key=lambda g: -g["item_count"])[:8],
-            "crawl": _run_status(),
+            "crawl": await _run_status(),
         }
     finally:
         await session.close()
@@ -186,11 +196,20 @@ async def items(
     tag_match: str = Query("any", description="any=任一标签 / all=同时满足"),
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
-    sort: str = "crawled",
+    sort: str = Query(
+        "publish",
+        description="排序：publish=按发帖时间倒序（默认，第一页最新）/ "
+                    "crawled=按抓取时间 / reply=按回复数 / like=按点赞数",
+    ),
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=200),
 ):
-    """条目列表（支持分类/分组筛选、关键词、作者、标签、时间范围、排序、分页）。"""
+    """条目列表（支持分类/分组筛选、关键词、作者、标签、时间范围、排序、分页）。
+
+    ⚠️ 默认排序是**发帖时间倒序**：第一页展示最新发布的帖子，依次到最旧。
+    排序键的别名收敛在 `store_cdp._normalize_sort`（前端传 `publish`、
+    后端原本只认 `published`，不匹配会静默变成按抓取时间排序）。
+    """
     from media_platform.t66y.store_cdp import T66yCdpStore
 
     engine, session = await _require_session()

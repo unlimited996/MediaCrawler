@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { t66yCdpApi } from '@/lib/api'
+import { ImageLightbox } from '@/components/ImageLightbox'
 import type {
   T66yCdpCateGroup, T66yCdpItem, T66yCdpOverview,
 } from '@/types/t66yCdp'
@@ -85,7 +86,20 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
     () => (d?.raw_json?.magnet_links || []).filter(Boolean),
     [d?.raw_json],
   )
+  // 已转储到 S3 的图片数量（展示用地址里有多少张走的是 S3 路径）。
+  // 后端把「展示地址(S3优先)」「原站地址(备用)」「S3地址」分开返回，
+  // 这里只用于在图片区标注多少张已进 S3。
+  const s3ImageCount = useMemo(
+    () => (d?.image_s3_urls || []).filter(Boolean).length,
+    [d?.image_s3_urls],
+  )
   const [copied, setCopied] = useState('')
+  // 大图预览：当前查看的图片索引（null = 未打开弹窗）
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null)
+  // 切换帖子时重置预览状态（避免沿用上一次的索引）
+  useEffect(() => {
+    setPreviewIndex(null)
+  }, [id])
   const [dlMsg, setDlMsg] = useState<Record<string, string>>({})
   /**
    * 把磁链交给**系统 BT 下载器**。
@@ -192,26 +206,48 @@ function ItemDetailPanel({ id, onClose }: { id: number; onClose: () => void }) {
                 <div className="mb-1 flex items-center gap-1 text-[11px] font-mono text-cyber-text-muted">
                   <ImageIcon className="h-3.5 w-3.5" /> 图片
                   <span className="text-cyber-neon-cyan">（{(d.image_urls || []).length}）</span>
+                  {s3ImageCount > 0 && (
+                    <span className="text-cyber-neon-green">
+                      （{s3ImageCount} 张已存 S3）
+                    </span>
+                  )}
                 </div>
                 <div className="grid grid-cols-4 gap-1">
                   {(d.image_urls || []).map((u, i) => (
-                    <a key={i}
-                       href={u}
-                       target="_blank"
-                       rel="noreferrer"
-                       title={u}
-                       className="block overflow-hidden rounded border border-cyber-border-subtle bg-cyber-bg-base/70 hover:border-cyber-neon-cyan"
+                    <button key={i}
+                            type="button"
+                            onClick={() => setPreviewIndex(i)}
+                            title={`查看大图：${u}`}
+                            className="block overflow-hidden rounded border border-cyber-border-subtle bg-cyber-bg-base/70 hover:border-cyber-neon-cyan"
                     >
                       <img src={u}
                            alt={`图片 ${i + 1}`}
                            loading="lazy"
                            referrerPolicy="no-referrer"
+                           onError={(e) => {
+                             // S3 地址加载失败 → 回落到原站地址（备用地址）。
+                             // 后端已把原站地址单独放在 image_urls_origin。
+                             const origin = (d.image_urls_origin || [])[i]
+                             const el = e.currentTarget
+                             if (origin && el.src !== origin) {
+                               el.src = origin
+                             }
+                           }}
                            className="h-16 w-full object-cover" />
-                    </a>
+                    </button>
                   ))}
                 </div>
               </section>
             )}
+
+            {/* 大图预览：点击缩略图在当前页弹窗显示，支持 ← / → 与两侧按钮切换 */}
+            <ImageLightbox
+              images={d.image_urls || []}
+              fallbackImages={d.image_urls_origin || []}
+              index={previewIndex}
+              onClose={() => setPreviewIndex(null)}
+              onIndexChange={setPreviewIndex}
+            />
 
             {magnetLinks.length > 0 && (
               <section>

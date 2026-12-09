@@ -50,7 +50,12 @@ export interface T66yCdpItem {
   tags?: string[]
   reply_count?: number
   like_count?: number
+  /** 展示用图片地址：**S3 优先**，未转储到 S3 的暂用原站地址 */
   image_urls?: string[]
+  /** 原站地址（备用）：始终保留原样，用于 S3 加载失败时回落 */
+  image_urls_origin?: string[]
+  /** 已转储到 S3 的图片地址（按原站顺序对应 image_urls_origin） */
+  image_s3_urls?: string[]
   /**
    * 详情页抓到的附加信息。
    * 磁力链接放在这里：`magnet_links` 是 `magnet:?xt=urn:btih:...` 数组

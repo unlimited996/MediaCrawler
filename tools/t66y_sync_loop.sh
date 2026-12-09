@@ -34,15 +34,27 @@ rotate_log() {
 
 # 锁是否陈旧（写入的 PID 已不存在）。
 # 强杀（TaskStop / kill -9）时 finally 不会执行 → 锁文件残留 → 循环永远跳过。
+#
+# ⚠️ PID 域陷阱：Git Bash 下 `$$` 返回的是 **MSYS 内部 PID**（如 510），
+#    与 Windows 原生 PID（如 449）**不是同一个域** —— 拿 `$$` 去 tasklist 查
+#    永远查不到 → 陈旧锁判定恒为真 → 真实在跑的同步会被误杀成"陈旧"。
+#    解决：锁里写 **Windows 原生 PID**（用 cygpath 的 MSYS 域 → 原生映射，
+#    或直接让 python 取 os.getpid()），探测时用 tasklist 比对原生 PID。
 lock_is_stale() {
     [ -f "$SYNC_LOCK" ] || return 1
     local pid
     pid=$(cat "$SYNC_LOCK" 2>/dev/null | tr -cd '0-9')
     [ -n "$pid" ] || return 0          # 空/非法内容 → 视为陈旧
-    if tasklist //FI "PID eq $pid" 2>/dev/null | grep -q "$pid"; then
+    # 用原生 PID 探测（tasklist 只认 Windows PID）
+    if tasklist //FI "PID eq $pid" 2>/dev/null | grep -qE "^[A-Za-z].*$pid"; then
         return 1                       # 进程还活着 → 锁有效
     fi
-    return 0                           # 进程没了 → 陈旧
+    # tasklist 匹配不上时不能直接判死：可能是 MSYS PID 域不匹配。
+    # 用 ps 再兜一次（MSYS 域能查到 MSYS PID），两边都查不到才判陈旧。
+    if ps -p "$pid" > /dev/null 2>&1; then
+        return 1
+    fi
+    return 0                           # 两边都查不到 → 陈旧
 }
 
 echo "[$(date '+%F %T')] 同步循环启动，每 ${INTERVAL}s 一次" >> "$LOG"
@@ -69,10 +81,14 @@ while true; do
     fi
 
     echo "[$(date '+%F %T')] 开始同步" >> "$LOG"
-    echo $$ > "$SYNC_LOCK"
+    # ⚠️ 锁里必须写 **Windows 原生 PID**，不能写 `$$`：
+    #    Git Bash 的 `$$` 是 MSYS 内部 PID，与 tasklist 认的原生 PID 不同域，
+    #    会让陈旧锁探测恒为真（详见 lock_is_stale 的说明）。
+    #    这里让 python 自己写 os.getpid() —— 它返回的正是原生 PID。
+    .venv/Scripts/python.exe -c "import os,sys; open(sys.argv[1],'w').write(str(os.getpid()))" "$SYNC_LOCK"
     # ⚠️ 超时必须**大于**一轮完整同步的耗时：
-    #   12 万行全量 upsert 实测需 ~20 分钟（回填任务同时在写源库，
-    #   WAL 竞争会进一步拖慢）。原来的 900s（15 分钟）不够，
+    #   12 万行全量 upsert 实测需 ~13-20 分钟（回填任务同时在写源库时更慢，
+    #   WAL 竞争会拖慢读取）。原来的 900s（15 分钟）不够，
     #   会把进程砍在半路 → 失败清单来不及落盘 → 数据停在半截。
     timeout "${SYNC_TIMEOUT:-3600}" .venv/Scripts/python.exe -m tools.t66y_sync_to_pg >> "$LOG" 2>&1
     rc=$?
