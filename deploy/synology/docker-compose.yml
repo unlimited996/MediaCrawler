@@ -123,6 +123,8 @@ services:
       # S3 备份循环跑在 library 进程：必须和 crawler 一样用内网 endpoint，
       # 否则上传走公网域名 → 群晖 NAT 回流 → 大包 ConnectionClosedError。
       S3_INTERNAL_ENDPOINT: http://192.168.10.38:3900
+      # 服务端取草榴图片域名不通时填代理；不填则直连（行为不变）
+      T66Y_IMAGE_FETCH_PROXY: ${T66Y_IMAGE_FETCH_PROXY:-}
       # ---- 服务互联 ----
       NACOS_ENABLED: "0"
       # Nacos 就在本机内网；当前 NACOS_ENABLED=0 走静态互联、不产生连接，

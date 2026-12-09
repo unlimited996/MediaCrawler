@@ -5,6 +5,35 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-10] 修复：t66y 图片 URL 没切 S3 + 对象键按分区存放
+
+现象：详情页图片本身能加载，但 `image_s3_urls` 恒为空。
+生产接口实测：`media_backup` 里已有 t66y 备份行，但 72,702 条 failed、
+24,930 条 pending；失败样例 `last_error="ConnectError: "`，而同期 xhs
+上传正常（97,889 uploaded）—— 是**服务端取草榴图片域名失败**，不是 S3 账号问题，
+也不是读取逻辑问题（`_s3_object_map` 只映射 status=uploaded，所以空数组是正确表现）。
+
+对象键也不符合要求：历史键是 `t66y/image/<tid>/<n>.jpg`，
+上传新对象则被写成公共的 `emoji/image/<sha>.jpg`，没有分区维度。
+
+改动：
+- `content_store.canonical_object_key(platform, partition)`：t66y 改为
+  `t66y/fid-<板块 fid>/<sha256><ext>`，与 emoji/kitchenhelper/xhs 同级；
+  `is_canonical_key()` 认识新前缀，t66y 之间仍按内容去重。
+- `media_backup`：上传时按 `t66y_cdp_item.category_fid` 解析分区（进程内缓存），
+  覆盖历史业务键；t66y **不再复用 emoji 公共对象**。
+- `_fetch_remote`：t66y 支持 `T66Y_IMAGE_FETCH_PROXY` 显式代理（不配则行为不变）；
+  两个 compose 都加了环境变量透传。
+- 读取侧确认无需改：`_item_dict` 已把 object_key 拼成
+  `/library/api/s3-backup/object/<key>`，并拆出 `image_urls` / `image_urls_origin` /
+  `image_s3_urls`。
+
+验证：`tests/test_t66y_s3_layout.py` 5 例（分区键、去重前缀、路径清洗、
+S3 URL 映射、无备份回落原站）；连同 S3 入队用例共 10 例全绿。
+
+上线后操作：设置代理 → `POST /library/api/s3-backup/retry`（无 ids = 全部 failed 重置）→
+观察 `image_s3_urls` 从空变为 `/library/api/s3-backup/object/t66y/fid-N/...`。
+
 ## [2026-12-06] 修复：增量抓取「20 秒空跑」+ 空正文/磁力不补 + 连接泄漏
 
 现象：定时任务 #30 连接浏览器成功、发现 16 个分类，随后每个板块都打印

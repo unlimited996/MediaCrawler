@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -186,6 +187,40 @@ def backup_key_for_media(media: MediaAttachment, platform: str,
                 else _fallback_filename(media))
     return object_key_for(platform, media.media_type or "image",
                           content_id, filename)
+
+
+
+#: content_id → 分区目录（进程内缓存，避免每张图都查一次 t66y_cdp_item）
+_T66Y_PARTITION_CACHE: Dict[str, str] = {}
+
+
+async def _t66y_partition(session, content_id: str) -> str:
+    """t66y 图片的分区目录：``fid-<板块 fid>``。
+
+    用 fid 而不是中文板块名：路径片段必须 ASCII 稳定，
+    中文经 sanitize_component 会变成一串下划线，既难读又容易撞名。
+    """
+    key = str(content_id or "")
+    if not key.isdigit():
+        return "unknown"
+    cached = _T66Y_PARTITION_CACHE.get(key)
+    if cached:
+        return cached
+    fid = None
+    try:
+        from media_platform.t66y.store_cdp import T66yCdpItem
+
+        fid = (await session.execute(
+            select(T66yCdpItem.category_fid)
+            .where(T66yCdpItem.item_key == key).limit(1)
+        )).scalar_one_or_none()
+    except Exception:  # noqa: BLE001
+        pass
+    part = f"fid-{int(fid)}" if fid else "unknown"
+    if len(_T66Y_PARTITION_CACHE) > 4096:
+        _T66Y_PARTITION_CACHE.clear()
+    _T66Y_PARTITION_CACHE[key] = part
+    return part
 
 
 # ---------------------------------------------------------------------------
@@ -397,8 +432,18 @@ async def _fetch_remote(url: str, platform: str) -> bytes:
                        "Chrome/131.0.0.0 Safari/537.36"),
         "Referer": _PLATFORM_REFERER.get(platform or "", "https://www.baidu.com/"),
     }
+    # 草榴图片域名在部分网络环境下服务端不可直连（浏览器能开、容器
+    # ConnectError）。允许显式指定取图代理；不配置时行为完全不变。
+    proxy = ""
+    if str(platform or "").lower() == "t66y":
+        proxy = (os.getenv("T66Y_IMAGE_FETCH_PROXY") or "").strip()
+    client_kwargs: Dict[str, Any] = {}
+    if proxy:
+        client_kwargs["proxy"] = proxy
+        utils.logger.info(f"[s3-backup] t66y 取图走代理：{proxy}")
+
     async with httpx.AsyncClient(timeout=60, follow_redirects=True,
-                                 trust_env=False) as client:
+                                 trust_env=False, **client_kwargs) as client:
         resp = await client.get(url, headers=headers)
     if resp.status_code != 200:
         raise RuntimeError(f"远端返回 {resp.status_code}")
@@ -479,6 +524,10 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
         select(MediaAttachment).where(MediaAttachment.id == row.media_id)
     )).scalar_one_or_none()
 
+    # 草榴：按帖子所属板块分区存放（t66y/fid-N/...），不复用 emoji 公共对象
+    is_t66y = str(row.platform or "").lower() == "t66y"
+    partition = await _t66y_partition(session, row.content_id or "") if is_t66y else ""
+
     row.status = "uploading"
     await session.commit()
 
@@ -496,6 +545,9 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
             # 同一 CDN 地址已备份过：直接复用，连远端字节都不用再下
             url_hit = await cs.find_canonical_by_url(
                 session, row.source_url, exclude_media_id=row.media_id)
+            if is_t66y and url_hit and not str(
+                    url_hit.get("object_key") or "").startswith("t66y/"):
+                url_hit = None
             if url_hit and await cs.object_exists(settings, url_hit["object_key"]):
                 checksum = url_hit.get("checksum") or ""
             else:
@@ -510,7 +562,9 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
             # 二次查库：拿锁期间可能已有别的 worker 上传了同一份内容
             canon = (url_hit or await cs.find_canonical(
                 session, checksum, exclude_media_id=row.media_id))
-            if canon and await cs.object_exists(settings, canon["object_key"]):
+            if (canon and (not is_t66y or str(
+                    canon.get("object_key") or "").startswith("t66y/"))
+                    and await cs.object_exists(settings, canon["object_key"])):
                 row.object_key = canon["object_key"]
                 row.status = "uploaded"
                 row.checksum = checksum
@@ -528,7 +582,11 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
                 return True, ""
 
             key = cs.canonical_object_key(
-                checksum, row.media_type or "image", row.mime_type)
+                checksum, row.media_type or "image", row.mime_type,
+                platform=row.platform, partition=partition)
+            if row.object_key != key:
+                utils.logger.info(
+                    f"[s3-backup] 修正 t66y 分区对象键：{row.object_key} -> {key}")
             row.object_key = key
             result = await _upload_with_fallback(
                 settings, local_path=local_path, data=data,

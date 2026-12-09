@@ -28,6 +28,8 @@ from database.models_v2 import EmojiAsset, MediaBackup
 EMOJI_PREFIX = "emoji"
 #: 与 media_dedup 的历史规范键兼容（老数据可能指向 dedup/）
 LEGACY_PREFIX = "dedup"
+#: 草榴社区按板块分区存放，与 emoji/kitchenhelper/xhs 同级
+T66Y_PREFIX = "t66y"
 #: 写入时校验只覆盖图片且不超过该体积，避免大视频拖慢抓取主流程
 MAX_INLINE_HASH_BYTES = 8 * 1024 * 1024
 
@@ -78,15 +80,28 @@ async def checksum_lock(checksum: str) -> asyncio.Lock:
 
 
 def canonical_object_key(checksum: str, media_type: str = "image",
-                         mime_type: Optional[str] = None) -> str:
-    """内容寻址键，与内容一一对应（幂等）。"""
+                         mime_type: Optional[str] = None,
+                         platform: Optional[str] = None,
+                         partition: Optional[str] = None) -> str:
+    """内容寻址键，与内容一一对应（幂等）。
+
+    * 草榴社区（t66y）：``t66y/{分区}/{sha256}{ext}``；分区用板块 fid
+      （``fid-<id>``，纯 ASCII 且稳定），与 emoji/kitchenhelper/xhs 同级。
+    * 其它平台：保持 ``emoji/{media_type}/{sha256}{ext}`` 不变。
+    """
     mt = media_type if media_type in ("image", "video", "audio") else "image"
     ext = _MIME_EXT.get((mime_type or "").lower(), ".bin")
+    if str(platform or "").lower() == "t66y":
+        from media_downloader.paths import sanitize_component
+
+        part = sanitize_component(str(partition or ""), "unknown")
+        return f"{T66Y_PREFIX}/{part}/{checksum}{ext}"
     return f"{EMOJI_PREFIX}/{mt}/{checksum}{ext}"
 
 
 def is_canonical_key(key: str) -> bool:
-    return str(key or "").startswith((f"{EMOJI_PREFIX}/", f"{LEGACY_PREFIX}/"))
+    return str(key or "").startswith(
+        (f"{EMOJI_PREFIX}/", f"{LEGACY_PREFIX}/", f"{T66Y_PREFIX}/"))
 
 
 async def find_canonical(session, checksum: str,
