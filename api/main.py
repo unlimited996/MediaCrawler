@@ -39,7 +39,8 @@ from .routers import (crawler_router, data_router, websocket_router, export_rout
                       config_router, story_router, discover_router, accounts_router,
                       scheduler_router, stance_tags_router, s3_backup_router,
                       recipe_router, media_router, app_config_router, life_router,
-                      emoji_assets_router, videos_router, t66y_router, t66y_cdp_router)
+                      emoji_assets_router, videos_router, t66y_router, t66y_cdp_router,
+                      user_dish_router)
 
 # Project root directory (used for running subprocesses like uv run main.py)
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -309,6 +310,8 @@ app.include_router(recipe_router, prefix="/api")
 app.include_router(media_router, prefix="/api")
 app.include_router(app_config_router, prefix="/api")
 app.include_router(life_router, prefix="/api")
+# 我的菜谱（KitchenHelper pkg-user-dish）：/api/user-dishes
+app.include_router(user_dish_router, prefix="/api")
 app.include_router(env_router, prefix="/api")
 
 # 服务名路由兼容（2026-11-04 拆分后）：

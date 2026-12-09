@@ -291,6 +291,7 @@ async def _build_bundle(session: AsyncSession) -> Dict[str, Any]:
             "favoriteCount": r.favorite_count or 0,
             "cookedCount": r.cooked_count or 0,
             "source": r.source,
+            "tips": r.tips,
             "publishedAt": r.published_at.isoformat() if r.published_at else None,
             "tags": tags_by_recipe.get(r.id, []),
         } for r in recipes],
@@ -741,6 +742,7 @@ async def _apply_payload(session: AsyncSession, r: Recipe, payload: Dict[str, An
         "processKey": "process_key", "intro": "intro", "servings": "servings",
         "durationMinutes": "duration_minutes", "difficulty": "difficulty",
         "variants": "variants", "status": "status", "sortOrder": "sort_order",
+        "tips": "tips",
     }
     if payload.get("difficulty") and payload["difficulty"] not in DIFFICULTY_VALUES:
         raise HTTPException(

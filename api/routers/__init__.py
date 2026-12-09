@@ -46,6 +46,8 @@ _ROUTER_EXPORTS = {
     "media_router": ("recipe", "media_router"),
     "app_config_router": ("recipe", "app_config_router"),
     "life_router": ("recipe", "life_router"),
+    # 我的菜谱（KitchenHelper pkg-user-dish）：自建 / 导入 / 分享 / 配额
+    "user_dish_router": ("user_dish", "router"),
     "env_router": ("env", "router"),
     "login_session_router": ("login_session", "router"),
     "captcha_session_router": ("captcha_session", "router"),

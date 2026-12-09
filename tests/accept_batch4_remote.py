@@ -105,9 +105,10 @@ def main() -> int:
     # ⑥ join 爆破封禁：连打 10 个不存在房间，第 11 次 429
     codes = []
     for i in range(11):
+        code = uuid.uuid4().hex[:6].upper()  # 签名与请求必须用同一个 code
         body = json.dumps({"deviceId": dev}).encode()
-        h = sign_headers(secret, dev, "POST", api_path(f"/collab/rooms/{uuid.uuid4().hex[:6].upper()}/join"), body)
-        r = req("POST", f"{BASE}/collab/rooms/{uuid.uuid4().hex[:6].upper()}/join",
+        h = sign_headers(secret, dev, "POST", api_path(f"/collab/rooms/{code}/join"), body)
+        r = req("POST", f"{BASE}/collab/rooms/{code}/join",
                 content=body, headers={**h, "Content-Type": "application/json"})
         codes.append(r.status_code)
     got_429 = 429 in codes
