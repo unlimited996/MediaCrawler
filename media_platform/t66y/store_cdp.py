@@ -382,6 +382,31 @@ class T66yCdpStore:
         )).scalars().all()
         return {str(x) for x in rows}
 
+    async def known_existing_keys(
+        self, session: AsyncSession, fid: int, item_keys: Sequence[str],
+    ) -> set:
+        """返回这批 item_key 里「库中已存在」的集合（**不要求正文完整**）。
+
+        与 known_complete_keys 的区别：
+          * known_complete_keys：有正文 + 详情已扫过 → 跳过详情页不重抓；
+          * 本方法：**只要这一行在库里就算命中**。
+
+        用途：增量模式的**板块结束判据** ——「某一页中出现已抓取过的
+        数据 → 视为该板块已抓完，立即停止」。
+        判重要宽松（存在即命中）：若用「完整入库」判，「有行但正文空」的
+        条目会让判据失效 —— 那些条目永远命中不了，板块就停不下来。
+        """
+        keys = [str(k) for k in item_keys if str(k)]
+        if not keys:
+            return set()
+        rows = (await session.execute(
+            select(T66yCdpItem.item_key).where(
+                T66yCdpItem.category_fid == fid,
+                T66yCdpItem.item_key.in_(keys),
+            )
+        )).scalars().all()
+        return {str(x) for x in rows}
+
     async def pending_content_items(
         self,
         session: AsyncSession,

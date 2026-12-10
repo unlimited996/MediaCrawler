@@ -1333,6 +1333,45 @@ class T66yCdpCrawler:
                             db_known, board.fid, [str(i.tid) for i in items]
                         )
 
+            # ── 增量模式的**板块结束判据**（页级判重）────────────────
+            # 语义（需求原文）：「当某一页中出现已抓取过的数据时，视为该
+            #   板块已抓取完毕，立即停止该板块并切换到下一个板块」。
+            #
+            # 为什么是**页级**而不是「逐条连续命中 N 条」：
+            #   站点列表按发帖时间**倒序**（新→旧）。翻到某一页时若该页
+            #   已经出现「以前抓过的条目」，说明再往后的页只会更旧 ——
+            #   这个板块的新帖已经全部拿到，没有继续翻的必要。
+            #   逐条判（连续 N 条）会误判：列表里混着置顶帖/回帖冒头，
+            #   旧帖会零星插在新帖中间，连续判据要到攒够 N 条才停，
+            #   反而多翻许多页、也容易在旧帖区里空转。
+            #
+            # ⚠️ 为什么不是「命中就立刻 return」（一字不改需求也会漏数据）：
+            #   置顶帖会让**旧帖插在新帖中间**。实测 fid=22 第 1 页：
+            #     第 1 位 = 新帖(tid=5877)
+            #     第 2~6 位 = 已抓过的**置顶帖**
+            #     第 7 位起 = 又是一批新帖
+            #   若命中第一个已抓条目就 return，本页那 94 条新帖**全漏**。
+            #   所以：命中即标记「本页之后不再翻页」，但**本页剩余新帖
+            #   仍要抓完** —— 兼顾「不漏新帖」与「命中即停该板块」。
+            #
+            # 判重标识用「库中已存在」（不要求正文完整）：
+            #   若用「完整入库」判，「有行但正文空」的条目永远命中不了，
+            #   板块就停不下来。
+            page_has_known = False
+            if self.incremental:
+                async with store.session() as db_exist:
+                    if db_exist is not None:
+                        existing = await store.known_existing_keys(
+                            db_exist, board.fid, [str(i.tid) for i in items]
+                        )
+                if existing:
+                    page_has_known = True
+                    utils.logger.info(
+                        f"[t66y-cdp] fid={board.fid} 第 {page_no} 页出现 "
+                        f"{len(existing)} 条已抓取过的数据 → 判定该板块已抓完，"
+                        f"抓完本页剩余新帖后停止翻页"
+                    )
+
             # 本页数据落库：页级 session，用完即归还
             async with store.session() as db:
                 for item in items:
@@ -1355,25 +1394,16 @@ class T66yCdpCrawler:
                         self.stats.items_skipped_deleted += 1
                         continue
 
-                    # 增量水位线：已完整入库的帖子跳过详情页。
-                    #   * 增量模式：连续 N 条说明后面的全是旧帖 → 增量到头，停止翻页；
+                    # 已完整入库的帖子跳过详情页（避免重复抓取）。
+                    #   * 增量模式：页级判重已在上面把「命中已抓过数据」的页
+                    #     整个拦下并结束该板块，走到这里说明本页全是新帖；
+                    #     这里再命中 = 新帖但正文/磁力不全 → 仍要重抓详情。
                     #   * 补齐模式：只跳过详情页，**继续翻页**
                     #     （后面可能还有没入库的条目，必须扫完）。
                     if (self.incremental or self.fill_missing) \
                             and str(item.tid) in known_complete:
                         self.stats.items_skipped_known += 1
                         known_streak += 1
-                        if self.incremental and known_streak >= self.incremental_stop_after:
-                            utils.logger.info(
-                                f"[t66y-cdp] fid={board.fid} 连续 {known_streak} 条已是最新"
-                                f"（第 {page_no} 页），判定增量到头，停止翻页"
-                            )
-                            await self._set_cursor(
-                                store, db, board.fid, last_page=last_done
-                            )
-                            if db is not None:
-                                await db.commit()
-                            return
                         continue
                     known_streak = 0
 
@@ -1392,6 +1422,14 @@ class T66yCdpCrawler:
                 await self._set_cursor(store, db, board.fid, last_page=last_done)
                 if db is not None:
                     await db.commit()
+                # 增量：本页出现过已抓过的数据 → 该板块已抓完，
+                # **不再翻下一页**，立即切到下一个板块。
+                if page_has_known:
+                    utils.logger.info(
+                        f"[t66y-cdp] fid={board.fid} 该板块已抓取完毕"
+                        f"（第 {page_no} 页命中已抓数据），切换下一板块"
+                    )
+                    return
 
     async def _set_cursor(
         self, store, db, fid: int, *, last_page: int, list_complete: bool = False
