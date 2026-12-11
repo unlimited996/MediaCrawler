@@ -113,7 +113,11 @@ services:
       T66Y_IMAGE_FETCH_PROXY: ${T66Y_IMAGE_FETCH_PROXY:-}
       # 通用取媒体代理：图片备份 / 视频转储直连失败时的统一退路
       # （先直连，失败才走代理；单条最多 3 次，到顶转「需人工处理」）
+      # 协议写对才有用：Privoxy 是 http://，SOCKS5 才写 socks5://
+      # （socks 需要 socksio，镜像已装；ffmpeg 不支持 socks，另见 FETCH_PROXY_HTTP）
       FETCH_PROXY: ${FETCH_PROXY:-http://192.168.10.38:11111}
+      # 可选：socks 场景下给 ffmpeg 用的同机 HTTP 端口（HTTP 代理部署留空即可）
+      FETCH_PROXY_HTTP: ${FETCH_PROXY_HTTP:-}
     # 主机有核显（Intel/AMD）时取消下面两行注释，把 /dev/dri 透传给容器，
     # ffmpeg 会自动改用 h264_vaapi 硬件编码（CPU 占用可从 4 核降到 1 核以内）。
     # devices:

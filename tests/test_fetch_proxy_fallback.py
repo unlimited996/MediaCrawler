@@ -54,6 +54,10 @@ def test_proxy_url_falls_back_to_legacy_env(monkeypatch):
 def test_should_try_proxy_matrix():
     assert fp.should_try_proxy(httpx.ConnectError("boom"))
     assert fp.should_try_proxy(TimeoutError("slow"))
+    # 代理地址本身不可用（协议不支持 / 缺 socksio）：这个出口就算废的
+    assert fp.should_try_proxy(
+        ImportError("Using SOCKS proxy, but the 'socksio' package is not installed"))
+    assert fp.should_try_proxy(ValueError("Unknown scheme for proxy URL"))
     # 出口 IP 被限 / 防盗链：换出口有意义
     for code in (401, 403, 429, 500, 502, 503):
         assert fp.should_try_proxy(fp.FetchError("x", status=code)), code
@@ -61,6 +65,67 @@ def test_should_try_proxy_matrix():
     # 真没了 / 超限：换出口没意义
     assert not fp.should_try_proxy(fp.FetchError("gone", status=404))
     assert not fp.should_try_proxy(fp.FetchError("big", kind="limit"))
+
+
+# ---------------------------------------------------------------------------
+# 代理协议：http 与 socks5 不能混用（httpx 要 socksio，ffmpeg 只认 http）
+# ---------------------------------------------------------------------------
+
+def test_normalize_proxy_adds_scheme_and_unifies_socks():
+    assert fp.normalize_proxy("") == ""
+    assert fp.normalize_proxy("  ") == ""
+    # 裸 host:port 按 HTTP 处理（内网常配的就是 Privoxy/tinyproxy）
+    assert fp.normalize_proxy("192.168.10.38:11111") == "http://192.168.10.38:11111"
+    # httpx 只认 socks5:// 这个 scheme 名
+    assert fp.normalize_proxy("socks5h://h:1080") == "socks5://h:1080"
+    assert fp.normalize_proxy("socks4a://h:1080") == "socks4://h:1080"
+    assert fp.normalize_proxy("SOCKS5://h:1080") == "SOCKS5://h:1080"
+
+
+def test_proxy_url_normalizes_bare_host(monkeypatch):
+    monkeypatch.setenv("FETCH_PROXY", "10.0.0.9:3128")
+    assert fp.proxy_url() == "http://10.0.0.9:3128"
+    assert fp.candidates() == ["", "http://10.0.0.9:3128"]
+
+
+def test_socks_without_socksio_is_dropped(monkeypatch):
+    """镜像里没有 socksio 时，宁可放弃代理退路，也不能构造客户端就崩。"""
+    monkeypatch.setattr(fp, "_SOCKSIO_PROBE", False)
+    monkeypatch.delenv("FETCH_PROXY_HTTP", raising=False)
+    monkeypatch.setenv("FETCH_PROXY", "socks5://192.168.10.38:11111")
+    assert fp.socksio_available() is False
+    assert fp.httpx_proxy("socks5://h:1080") == ""
+    assert fp.proxy_url() == ""
+    assert fp.candidates() == [""]
+
+
+def test_socks_without_socksio_uses_http_side_port(monkeypatch):
+    """同机并行暴露了 HTTP 端口时，缺 socksio 也能继续走代理。"""
+    monkeypatch.setattr(fp, "_SOCKSIO_PROBE", False)
+    monkeypatch.setenv("FETCH_PROXY_HTTP", "192.168.10.38:8080")
+    assert fp.httpx_proxy("socks5://192.168.10.38:11111") == "http://192.168.10.38:8080"
+    # 显式关掉备用入口就回到「无代理」
+    monkeypatch.setenv("FETCH_PROXY_HTTP", "off")
+    assert fp.httpx_proxy("socks5://192.168.10.38:11111") == ""
+
+
+def test_socks_with_socksio_is_kept(monkeypatch):
+    monkeypatch.setattr(fp, "_SOCKSIO_PROBE", True)
+    monkeypatch.delenv("FETCH_PROXY_HTTP", raising=False)
+    monkeypatch.setenv("FETCH_PROXY", "socks5://192.168.10.38:11111")
+    assert fp.proxy_url() == "socks5://192.168.10.38:11111"
+    assert fp.candidates() == ["", "socks5://192.168.10.38:11111"]
+
+
+def test_ffmpeg_proxy_only_accepts_http(monkeypatch):
+    monkeypatch.delenv("FETCH_PROXY_HTTP", raising=False)
+    # HTTP 代理：ffmpeg 能直接用
+    assert fp.ffmpeg_proxy("http://10.0.0.9:3128") == "http://10.0.0.9:3128"
+    # SOCKS：ffmpeg 的 -http_proxy 不认，没备用 HTTP 入口就直连
+    assert fp.ffmpeg_proxy("socks5://10.0.0.9:1080") == ""
+    monkeypatch.setenv("FETCH_PROXY_HTTP", "http://10.0.0.9:8080")
+    assert fp.ffmpeg_proxy("socks5://10.0.0.9:1080") == "http://10.0.0.9:8080"
+    assert fp.ffmpeg_proxy("") == ""
 
 
 def test_mask_proxy_hides_credentials():

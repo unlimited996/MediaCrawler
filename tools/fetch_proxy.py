@@ -25,6 +25,9 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 #: compose 中 FETCH_PROXY 的默认值（群晖内网通用出口）
+#: 注意这里的协议前缀不是装饰：宿主 11111 映射的是容器内 Privoxy 的 HTTP
+#: 端口，填 ``socks5://`` 会让 httpx 走 SOCKS5 握手、ffmpeg 的 -http_proxy
+#: 直接失效（两者协议不通用）。
 DEFAULT_FETCH_PROXY = "http://192.168.10.38:11111"
 #: 单条记录的自动尝试上限（含首次；到顶即转「需人工处理」）
 MAX_ATTEMPTS = 3
@@ -33,6 +36,14 @@ ATTEMPT_KEEP = 10
 
 #: 这些值等价于「显式关闭代理退路」（留空不算：留空回落到默认地址）
 _DISABLED = {"0", "off", "none", "false", "no", "disable", "disabled"}
+
+#: SOCKS 家族协议（httpx 支持 socks5/socks5h，但必须装 socksio）
+_SOCKS_SCHEMES = {"socks5", "socks5h", "socks4", "socks4a"}
+#: 只有 socksio 装好，httpx 才能建 SOCKS 连接；缺它会在构造客户端时抛
+#: ImportError("Using SOCKS proxy, but the 'socksio' package is not installed")
+_SOCKSIO_PROBE: Optional[bool] = None
+#: socks 不可用时，同一台代理上是否有并行暴露的 HTTP 端口（ffmpeg 只能用它）
+_WARNED: set = set()
 
 #: 平台 Referer：图床/视频 CDN 普遍校验来源，缺了直接 403
 _PLATFORM_REFERER = {
@@ -79,11 +90,127 @@ def mask_proxy(url: str) -> str:
     return url
 
 
+def normalize_proxy(url: str) -> str:
+    """把配置里写的代理串补成标准 URL，顺手统一 SOCKS 写法。
+
+    - 缺协议前缀（``192.168.10.38:11111``）补 ``http://``：内网这两种代理
+      里 HTTP/Privoxy 才是常配的默认形态，猜错也只是回落到「不可用」而
+      不会是另一种协议的静默错连；
+    - ``socks5h://`` → ``socks5://``：httpx 只认后者的 scheme 名（域名解析
+      行为一致，都是远端解析）。
+    """
+    val = (url or "").strip()
+    if not val:
+        return ""
+    if "://" not in val:
+        val = "http://" + val
+    low = val.lower()
+    if low.startswith("socks5h://"):
+        val = "socks5://" + val[len("socks5h://"):]
+    elif low.startswith("socks4a://"):
+        val = "socks4://" + val[len("socks4a://"):]
+    return val
+
+
+def scheme_of(url: str) -> str:
+    """取代理协议名（小写，无协议串时按 http）。"""
+    if not url:
+        return ""
+    try:
+        return (urlsplit(url).scheme or "http").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def is_socks(url: str) -> bool:
+    return scheme_of(url) in _SOCKS_SCHEMES
+
+
+def socksio_available() -> bool:
+    """socksio 是否可用（httpx 走 SOCKS 的前置依赖，缺了必然 ImportError）。"""
+    global _SOCKSIO_PROBE
+    if _SOCKSIO_PROBE is None:
+        try:
+            import socksio  # noqa: F401
+            _SOCKSIO_PROBE = True
+        except Exception:  # noqa: BLE001
+            _SOCKSIO_PROBE = False
+    return _SOCKSIO_PROBE
+
+
+def http_fallback_url(url: str) -> str:
+    """给「只支持 HTTP 代理」的客户端（ffmpeg）找同一台代理的 HTTP 入口。
+
+    SOCKS 端口和 HTTP 端口是两个不同协议的服务，不能互换；只有部署方明确
+    告知并行暴露了 HTTP 端口（``FETCH_PROXY_HTTP``）才用它，否则返回空串
+    （宁可不走代理，也不要拿 socks 地址去骗 ffmpeg 白等超时）。
+    """
+    raw = (os.getenv("FETCH_PROXY_HTTP") or "").strip()
+    if raw.lower() in _DISABLED:
+        return ""
+    return normalize_proxy(raw)
+
+
+def _warn_once(key: str, msg: str, *args: Any) -> None:
+    """同一类告警整进程只打一次（批处理里每条记录重复刷屏没意义）。"""
+    if key in _WARNED:
+        return
+    _WARNED.add(key)
+    try:
+        from tools import utils
+        utils.logger.warning(msg, *args)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def httpx_proxy(proxy: str) -> str:
+    """把配置代理转成 httpx 能真正连上的地址（否则返回空串 = 直连）。
+
+    - HTTP/HTTPS 代理：原样用；
+    - SOCKS + socksio 可用：原样用（httpx 支持）；
+    - SOCKS + socksio 缺失：不用它（构造客户端就会抛 ImportError），
+      有 ``FETCH_PROXY_HTTP`` 时改用它，否则直接放弃代理退路。
+    """
+    px = normalize_proxy(proxy)
+    if not px:
+        return ""
+    if not is_socks(px):
+        return px
+    if socksio_available():
+        return px
+    alt = http_fallback_url(px)
+    _warn_once(
+        "socks-no-socksio",
+        "[fetch-proxy] 配置的 %s 是 SOCKS 代理，但镜像内缺少 socksio 依赖，"
+        "无法通过它取媒体；%s", mask_proxy(px),
+        f"改走 FETCH_PROXY_HTTP={mask_proxy(alt)}" if alt else
+        "已忽略该代理（请改用 http:// 的 Privoxy 端口，或安装 httpx[socks]）")
+    return alt
+
+
+def ffmpeg_proxy(proxy: str) -> str:
+    """ffmpeg 用的代理：它只认 HTTP，SOCKS 必须换同机 HTTP 端口。"""
+    px = normalize_proxy(proxy)
+    if not px:
+        return ""
+    if not is_socks(px):
+        return px
+    alt = http_fallback_url(px)
+    if not alt:
+        _warn_once(
+            "ffmpeg-socks",
+            "[fetch-proxy] HLS 转码需要 ffmpeg，它不支持 SOCKS 代理 %s；"
+            "如需转码走代理请设置 FETCH_PROXY_HTTP=http://<host>:<port>",
+            mask_proxy(px))
+    return alt
+
+
 def proxy_url() -> str:
     """当前通用代理地址；未配置或显式关闭返回空串。
 
     优先 ``FETCH_PROXY``；老部署只配了 ``T66Y_IMAGE_FETCH_PROXY`` 时
     沿用它（语义上就是同一个内网出口），两者都没写则用默认地址。
+    返回值已做协议归一化，且已验证当前进程能否真正使用该协议。
     """
     raw = os.getenv("FETCH_PROXY")
     if raw is None:
@@ -91,7 +218,7 @@ def proxy_url() -> str:
     val = (raw or "").strip()
     if val.lower() in _DISABLED:
         return ""
-    return val or DEFAULT_FETCH_PROXY
+    return httpx_proxy(val or DEFAULT_FETCH_PROXY)
 
 
 def proxy_timeout_kwargs(proxy: str) -> Dict[str, Any]:
@@ -114,9 +241,16 @@ def referer_for(platform: str) -> str:
 
 
 def is_transport_error(exc: BaseException) -> bool:
-    """连接层故障（换出口可能有效）；HTTP 状态码错误不算在这里。"""
+    """连接层故障（换出口可能有效）；HTTP 状态码错误不算在这里。
+
+    代理地址本身不可用（协议不受支持 / scheme 写错 / 缺 socksio）也归到
+    这一类：对这个出口来说就是"连不通"，换成直连或下一个出口才可能成功。
+    """
     import httpx
 
+    if isinstance(exc, (ImportError, ValueError)):
+        text = str(exc).lower()
+        return "socks" in text or "proxy" in text
     return isinstance(exc, (httpx.TransportError, ConnectionError,
                             TimeoutError, OSError))
 

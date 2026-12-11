@@ -278,23 +278,27 @@ def _referer_for_platform(url: str) -> str:
 async def _transcode_hls_url(url: str, dst: Path, proxy: str = "") -> Dict[str, Any]:
     """HLS 播放列表：ffmpeg 直接读 URL 分片并输出 H.264/AAC MP4。
 
-    proxy 非空时给 ffmpeg 挂 http/https 代理（``-http_proxy`` + 环境变量双保险：
-    不同 ffmpeg 版本对 https 的代理参数解析不一致，环境变量覆盖面更广）。
+    ``proxy`` 必须是 **HTTP 代理**：ffmpeg 的 ``-http_proxy`` /
+    ``http_proxy`` 环境变量都不认 SOCKS 协议，传 ``socks5://`` 只会让转码
+    白等一轮超时。调用方负责用 ``fetch_proxy.ffmpeg_proxy()`` 先换算，
+    拿不到 HTTP 入口时传空串（直连）。
     """
     import os as _os
 
     from media_downloader.ffmpeg import ffmpeg_path
+    from tools import fetch_proxy
 
     executable = ffmpeg_path()
     if not executable:
         raise RuntimeError("HLS 源需要 ffmpeg，但镜像内不可用")
     args = [executable, "-hide_banner", "-loglevel", "error", "-y"]
     env = None
-    if proxy:
-        args += ["-http_proxy", proxy]
+    http_proxy = fetch_proxy.ffmpeg_proxy(proxy)
+    if http_proxy:
+        args += ["-http_proxy", http_proxy]
         env = dict(_os.environ)
-        env.update({"http_proxy": proxy, "https_proxy": proxy,
-                    "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy})
+        env.update({"http_proxy": http_proxy, "https_proxy": http_proxy,
+                    "HTTP_PROXY": http_proxy, "HTTPS_PROXY": http_proxy})
     args += ["-i", url,
              "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",

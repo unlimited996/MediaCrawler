@@ -25,7 +25,10 @@ python-dotenv==1.0.1
 # 菜谱域的 UploadFile/File(...) 表单上传依赖它：FastAPI 解析带文件的表单时
 # 会 import multipart，缺这个包会让**整个 app 在 import 阶段就崩**。
 python-multipart>=0.0.9
-httpx==0.28.1
+# httpx 走 SOCKS 代理（socks5://）时必须装 socksio，缺它会在构造客户端时
+# 直接抛 ImportError（不是网络错误，交易：tools/fetch_proxy.py 的代理退路
+# 会静默失效）。装 extra 而不是单列 socksio，版本跟随 httpx 约束。
+httpx[socks]==0.28.1
 websockets>=15.0.1
 aiofiles~=23.2.1
 

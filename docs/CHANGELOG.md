@@ -5,6 +5,37 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 修复：取媒体代理协议不匹配（SOCKS5 被当成 HTTP / ffmpeg 不认 SOCKS）
+
+现象：容器内已确认代理可达，但转储仍整批失败。排查发现失败不在网络，而在
+**协议与出口地址不匹配**——配置里只写 `host:port`、或写成 `socks5://`
+而代码一律当 HTTP 代理用：
+- `httpx` 用 SOCKS5 必须装 `socksio`，缺它时在**构造客户端**就抛
+  `ImportError`（不是网络异常），记录的失败原因看起来像「代理不可用」；
+- `ffmpeg` 的 `-http_proxy` / `http_proxy` 环境变量**只认 HTTP**，把
+  `socks5://` 传给它等于让它白等到超时，HLS 视频永远转不出来；
+- 裸 `192.168.10.38:11111` 缺 scheme 时 httpx 直接报 URL 非法。
+
+改动：
+- `tools/fetch_proxy.py`：
+  - 新增 `normalize_proxy`（裸 `host:port` 补 `http://`、`socks5h://`→
+    `socks5://`，`socks4a://`→`socks4://`），`scheme_of` / `is_socks`；
+  - 新增 `socksio_available` + `httpx_proxy`：SOCKS 且缺 socksio 时**不再**
+    把不可用地址交给 httpx（否则每条记录都以 ImportError 收场），改为用
+    `FETCH_PROXY_HTTP` 的同机 HTTP 入口，没有则明确放弃代理退路并告警一次；
+  - 新增 `ffmpeg_proxy`：HTTP 原样返回，SOCKS 一律换算成 `FETCH_PROXY_HTTP`
+    （拿不到就返回空串走直连，不再把错误协议塞给 ffmpeg）；
+  - `is_transport_error` 把「协议不支持 / scheme 非法 / 缺 socksio」这类
+    出口级错误归为可换出口的故障，`should_try_proxy` 才会继续尝试。
+- `tools/video_store.py::_transcode_hls_url` 改用 `ffmpeg_proxy` 换算后的
+  地址，`-http_proxy` 与环境变量只挂 HTTP 代理。
+- `requirements-core.txt`：`httpx==0.28.1` → `httpx[socks]==0.28.1`，镜像内
+  自带 `socksio`，SOCKS5 出口可直接用于 httpx。
+- compose / `deploy/.env.example`：补充协议写法说明与可选
+  `FETCH_PROXY_HTTP`（socks 场景下给 ffmpeg 兜底的同机 HTTP 端口）。
+- 测试：`tests/test_fetch_proxy_fallback.py` 增至 21 项（新增协议归一化、
+  缺 socksio 降级、socks 保留、ffmpeg 只收 HTTP 等 6 项）。
+
 ## [2026-12-11] 新增：S3 转储失败自动改走 FETCH_PROXY 代理 + 3 次上限 + 人工重试入口
 
 现象：`media_backup` 里大批 failed（t66y 70k+），失败原因多为
