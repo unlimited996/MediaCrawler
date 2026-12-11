@@ -270,27 +270,27 @@ RUN if [ "$APT_MIRROR" != "deb.debian.org" ]; then \
               /usr/share/doc/* /usr/share/man/* /usr/share/info/* \
               /usr/share/locale/* /tmp/*
 
-COPY --from=app-source /app/ /app/
-# 前端产物：唯一需要静态页的镜像
-COPY --from=webui-builder /app/api/webui/ /app/api/webui/
+# -----------------------------------------------------------------------------
+# 层顺序（2026-12-12 调整）：固定依赖在上，源码在下
+#
+#   以前 app-library 是「apt → COPY 源码 → pip multipart → mkdir → Playwright」，
+#   COPY 源码排在中间，导致每次改业务代码都让其后所有层缓存失效：
+#   Chromium 重下 131MB、镜像上层全部是新层，registry 无法复用，
+#   单次推送 734MB 在公网链路上要近 1 小时。
+#
+#   现在 ffmpeg / python-multipart / Playwright+Chromium / 目录创建全部前置，
+#   源码与前端产物放最后：改代码只重建末尾几层，推送量从 734MB 降到几十 MB。
+# -----------------------------------------------------------------------------
 
-# recipe_router 的 UploadFile 路由需要 python-multipart。刻意放最终层安装：
-# 改 requirements-core.txt 会让 pip / Playwright 浏览器层全部缓存失效（浏览器
-# 125MB 要重下），而 library 是唯一 include recipe_router 的部署目标；crawler
-# 不需要这个依赖，也就不装。
+# recipe_router 的 UploadFile 路由需要 python-multipart。library 是唯一
+# include recipe_router 的部署目标；crawler 不需要这个依赖，也就不装。
 RUN pip install --no-cache-dir "python-multipart>=0.0.9" \
     && rm -rf /root/.cache /tmp/*
 
-RUN mkdir -p /app/data /app/browser_data /app/database /app/logs /app/deploy \
-    && chmod +x /app/docker-entrypoint.sh
-
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
-
-
 # -----------------------------------------------------------------------------
-# Stage 6：草榴社區 **HTTP 直连** 抓取（library 镜像）
+# 草榴社區 **HTTP 直连** 抓取的浏览器支持（library 镜像）
 #
-# ⚠️ 2026-12-09 变更：**不再安装 Playwright / Chromium**。
+# ⚠️ 2026-12-09 变更：草榴抓取**不再需要** Playwright / Chromium。
 #
 #   草榴抓取已统一改成 **HTTP 直连**（media_platform/t66y/http_session.py）：
 #     * CDP 走浏览器加载完整页面 + JS + CSS + 图片，资源请求数是 HTTP 直连的
@@ -305,8 +305,8 @@ ENTRYPOINT ["/app/docker-entrypoint.sh"]
 #   HTTP 直连路径完全不碰 playwright（只有本机的
 #   `tools/t66y_export_cookies.py` 导 cookie 时才会用到）。
 #
-#   下面的 Playwright 段保留给**需要浏览器的其它平台**（xhs 扫码登录等），
-#   草榴本身不再需要。
+#   本段**不能删**：library 的 api/routers/login_session.py 仍需启动浏览器做
+#   xhs 等平台的扫码登录，属 library 镜像对外能力；只是草榴抓取不再用它。
 # -----------------------------------------------------------------------------
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 ARG PIP_INDEX_URL=
@@ -320,6 +320,19 @@ RUN PIP_ARGS="--no-cache-dir --retries 10 --timeout 120"; \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/* \
               /usr/share/doc/* /usr/share/man/* /usr/share/info/* /root/.cache /tmp/*
+
+RUN mkdir -p /app/data /app/browser_data /app/database /app/logs /app/deploy
+
+# -----------------------------------------------------------------------------
+# 源码层：唯一随业务代码变化的部分，放最后
+# -----------------------------------------------------------------------------
+COPY --from=app-source /app/ /app/
+# 前端产物：唯一需要静态页的镜像
+COPY --from=webui-builder /app/api/webui/ /app/api/webui/
+
+RUN chmod +x /app/docker-entrypoint.sh
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
 
 FROM browser-runtime AS app-browser
 
