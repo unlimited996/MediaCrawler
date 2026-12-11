@@ -33,6 +33,9 @@ from sqlalchemy import select, update
 
 from database.models_v2 import VideoAsset
 from tools import utils
+from tools.fetch_proxy import (
+    FetchError, MAX_ATTEMPTS, append_attempt, clear_attempts,
+)
 from tools.v2_sync import _v2_session
 
 #: 桶名只换 Bucket，endpoint / 密钥 / region 完全复用现有 S3Config
@@ -223,52 +226,83 @@ async def enqueue_video(session, *, platform: str, content_id: str,
         if u and u not in urls and u != row.source_url:
             urls.append(u)
     row.backup_urls = urls
-    if row.status == "failed":
+    # 已达上限（需人工处理）的不因重新抓取而自动复活：只能从界面手动重试，
+    # 否则同一份坏链接会被反复抓取反复拉起，白白占住批处理槽位。
+    if row.status == "failed" and not (row.ext or {}).get("manual_required"):
         row.status = "pending"
         row.last_error = None
         row.retry_count = 0
+        row.ext = clear_attempts(row.ext)
     await session.flush()
     return row.id
 
 
 async def _fetch_to_file(client: httpx.AsyncClient, url: str, dst: Path) -> Dict[str, Any]:
     """流式下载到临时文件；返回原始大小 / Content-Type，绝不整包读进内存。"""
-    headers = {"User-Agent": USER_AGENT, "Referer": "https://www.xiaohongshu.com/"}
+    headers = {"User-Agent": USER_AGENT, "Referer": _referer_for_platform(url)}
     size = 0
     ctype = ""
     async with client.stream("GET", url, headers=headers,
                              timeout=DOWNLOAD_TIMEOUT_SEC,
                              follow_redirects=True) as resp:
         if resp.status_code != 200:
-            raise RuntimeError(f"视频源返回 HTTP {resp.status_code}")
+            raise FetchError(f"视频源返回 HTTP {resp.status_code}",
+                             status=resp.status_code,
+                             kind=("transport" if resp.status_code >= 500 else "http"),
+                             url=url)
         ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
         if any(bad in ctype for bad in _BAD_TYPES):
-            raise RuntimeError(f"视频源返回了非媒体内容（{ctype}），可能是防盗链页")
+            raise FetchError(f"视频源返回了非媒体内容（{ctype}），可能是防盗链页",
+                             status=resp.status_code, kind="content", url=url)
         with open(dst, "wb") as fh:
             async for chunk in resp.aiter_bytes(chunk_size=256 * 1024):
                 size += len(chunk)
                 if size > MAX_VIDEO_BYTES:
-                    raise RuntimeError(
-                        f"源片超过 {MAX_VIDEO_BYTES // 1024 // 1024}MB 上限")
+                    raise FetchError(
+                        f"源片超过 {MAX_VIDEO_BYTES // 1024 // 1024}MB 上限",
+                        kind="limit", url=url)
                 fh.write(chunk)
     if size < 1024:
-        raise RuntimeError(f"源片过小（{size} 字节），疑似错误页")
+        raise FetchError(f"源片过小（{size} 字节），疑似错误页",
+                         kind="content", url=url)
     return {"size": size, "content_type": ctype, "source_kind": "file"}
 
 
-async def _transcode_hls_url(url: str, dst: Path) -> Dict[str, Any]:
-    """HLS 播放列表：ffmpeg 直接读 URL 分片并输出 H.264/AAC MP4。"""
+def _referer_for_platform(url: str) -> str:
+    """按来源平台给 Referer（xhs CDN 缺 Referer 直接 403）。"""
+    from tools import fetch_proxy
+
+    return fetch_proxy.referer_for(fetch_proxy.platform_of_url(url))
+
+
+async def _transcode_hls_url(url: str, dst: Path, proxy: str = "") -> Dict[str, Any]:
+    """HLS 播放列表：ffmpeg 直接读 URL 分片并输出 H.264/AAC MP4。
+
+    proxy 非空时给 ffmpeg 挂 http/https 代理（``-http_proxy`` + 环境变量双保险：
+    不同 ffmpeg 版本对 https 的代理参数解析不一致，环境变量覆盖面更广）。
+    """
+    import os as _os
+
     from media_downloader.ffmpeg import ffmpeg_path
 
     executable = ffmpeg_path()
     if not executable:
         raise RuntimeError("HLS 源需要 ffmpeg，但镜像内不可用")
+    args = [executable, "-hide_banner", "-loglevel", "error", "-y"]
+    env = None
+    if proxy:
+        args += ["-http_proxy", proxy]
+        env = dict(_os.environ)
+        env.update({"http_proxy": proxy, "https_proxy": proxy,
+                    "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy})
+    args += ["-i", url,
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+             "-movflags", "+faststart", "-f", "mp4", str(dst)]
     proc = await asyncio.create_subprocess_exec(
-        executable, "-hide_banner", "-loglevel", "error", "-y", "-i", url,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
-        "-movflags", "+faststart", "-f", "mp4", str(dst),
+        *args,
         stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
     _, err = await asyncio.wait_for(proc.communicate(), timeout=DOWNLOAD_TIMEOUT_SEC)
     if proc.returncode != 0 or not dst.exists() or dst.stat().st_size < 1024:
@@ -278,12 +312,79 @@ async def _transcode_hls_url(url: str, dst: Path) -> Dict[str, Any]:
             "source_kind": "hls"}
 
 
+async def _pull_source(url: str, src: Path, out: Path, row_id: int) -> Dict[str, Any]:
+    """取回并归一化单个候选地址：**直连优先，失败改走 FETCH_PROXY 代理**。
+
+    代理只影响「下载/取流」这一段；上传仍走内网 endpoint 那套逻辑。
+    返回 info（含 via_proxy 标记），供记录里留痕。
+    """
+    from media_downloader.ffmpeg import normalize_video, probe_video
+    from tools import fetch_proxy
+
+    last_exc: Optional[BaseException] = None
+    for proxy in fetch_proxy.candidates():
+        use_proxy = bool(proxy)
+        kwargs: Dict[str, Any] = {"trust_env": False,
+                                  **_fetch_proxy_timeout(proxy)}
+        if proxy:
+            kwargs["proxy"] = proxy
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                # 先用 URL 后缀判断 HLS，避免把播放列表存成假视频
+                if ".m3u8" in url.lower():
+                    info = await _transcode_hls_url(url, src, proxy=proxy)
+                    shutil.move(str(src), str(out))
+                    info["via_proxy"] = use_proxy
+                    return info
+                log_event(row_id, "下载中…" if not use_proxy
+                          else f"下载中（经代理 {fetch_proxy.mask_proxy(proxy)}）…")
+                info = await _fetch_to_file(client, url, src)
+                log_event(row_id, f"下载完成：{info.get('size')} 字节")
+                _check_cancel(row_id)
+                probe = await probe_video(src)
+                log_event(row_id, f"归一化：源 {probe.get('codec_v') or '?'}/"
+                                   f"{probe.get('codec_a') or '-'}")
+                norm = await normalize_video(src, out, probe)
+                log_event(row_id, "重封装完成（无需重编码）"
+                          if norm.get("remuxed") else "转码完成")
+                _check_cancel(row_id)
+                final_out = Path(norm["path"])
+                info["transcoded"] = bool(norm.get("transcoded"))
+                if not norm.get("available"):
+                    utils.logger.warning(
+                        f"[video_store] ffmpeg 不可用，降级为原样转储 {url[:80]}")
+                    final_out = src
+                info.update(probe)
+                info["via_proxy"] = use_proxy
+                if final_out != out:
+                    shutil.move(str(final_out), str(out))
+                return info
+        except VideoCancelled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_exc = e
+            for p in (src, out):
+                if p.exists():
+                    p.unlink(missing_ok=True)
+            if not use_proxy and fetch_proxy.should_try_proxy(e):
+                utils.logger.info(
+                    "[video_store] 直连失败(%s: %s)，改用代理重试：%s",
+                    type(e).__name__, str(e)[:120], url)
+                log_event(row_id, f"直连失败（{type(e).__name__}），改用代理重试")
+                continue
+            raise
+    raise last_exc or RuntimeError("取回失败")  # pragma: no cover
+
+
+def _fetch_proxy_timeout(proxy: str) -> Dict[str, Any]:
+    from tools import fetch_proxy
+
+    return fetch_proxy.proxy_timeout_kwargs(proxy)
+
+
 async def archive_video(session, row: VideoAsset, settings,
                         key_prefix: str = "") -> Dict[str, Any]:
     """单条转储：下载 → 归一化 → 上传 → 校验。成功写回准确的原始大小。"""
-    from media_downloader.ffmpeg import (
-        probe_video, normalize_video,
-    )
     from tools.s3_client import head_object, upload_file
 
     if row.status == "uploaded" and row.object_key:
@@ -300,35 +401,18 @@ async def archive_video(session, row: VideoAsset, settings,
     try:
         urls = [row.source_url, *(row.backup_urls or [])]
         last_error = ""
+        via_proxy = False
         for url in [u for u in urls if u]:
             src = tmp_dir / "source.bin"
             out = tmp_dir / "normalized.mp4"
             try:
-                async with httpx.AsyncClient() as client:
-                    # 先用 HEAD/首段判断 HLS，避免把播放列表存成假视频
-                    is_hls = ".m3u8" in url.lower()
-                    if is_hls:
-                        info = await _transcode_hls_url(url, src)
-                        shutil.move(str(src), str(out))
-                    else:
-                        log_event(row.id, "下载中…")
-                        info = await _fetch_to_file(client, url, src)
-                        log_event(row.id, f"下载完成：{info.get('size')} 字节")
-                        _check_cancel(row.id)
-                        probe = await probe_video(src)
-                        log_event(row.id, f"归一化：源 {probe.get('codec_v') or '?'}/"
-                                           f"{probe.get('codec_a') or '-'}")
-                        norm = await normalize_video(src, out, probe)
-                        log_event(row.id, "重封装完成（无需重编码）"
-                                  if norm.get("remuxed") else "转码完成")
-                        _check_cancel(row.id)
-                        out = Path(norm["path"])
-                        info["transcoded"] = bool(norm.get("transcoded"))
-                        if not norm.get("available"):
-                            utils.logger.warning(
-                                f"[video_store] ffmpeg 不可用，降级为原样转储 {row.content_id}")
-                            out = src
-                        info.update(probe)
+                # 直连优先，失败改用 FETCH_PROXY 代理再试一次（见 _pull_source）
+                info = await _pull_source(url, src, out, row.id)
+                via_proxy = bool(info.pop("via_proxy", False))
+                # 归一化产物落盘后统一用 out；ffmpeg 不可用时降级为源文件
+                if not out.exists() and src.exists():
+                    shutil.move(str(src), str(out))
+
                 if not out.exists() or out.stat().st_size < 1024:
                     raise RuntimeError("转储产物为空")
                 with open(out, "rb") as fh:
@@ -389,10 +473,16 @@ async def archive_video(session, row: VideoAsset, settings,
                 row.duration_sec = info.get("duration_sec") or None
                 row.uploaded_at = _now()
                 row.last_error = None
+                row.last_attempt_at = _now()
                 ext = dict(row.ext or {})
                 ext["source_kind"] = info.get("source_kind", "file")
                 ext["transcoded"] = bool(info.get("transcoded"))
-                row.ext = ext
+                if via_proxy:
+                    # 靠代理救回来的那次留痕，方便事后判断出口是否该常开
+                    ext["last_fetch_via_proxy"] = True
+                else:
+                    ext.pop("last_fetch_via_proxy", None)
+                row.ext = clear_attempts(ext)
                 await session.commit()
                 utils.logger.info(
                     f"[video_store] 已转储 {row.content_id} → {settings.bucket}/{key} "
@@ -420,11 +510,27 @@ async def archive_video(session, row: VideoAsset, settings,
         log_event(row.id, "已手动终止")
         return {"ok": False, "id": row.id, "error": "已手动终止", "cancelled": True}
     except Exception as e:
-        row.status = "failed"
         row.retry_count = int(row.retry_count or 0) + 1
         row.last_error = str(e)[:1000]
+        row.last_attempt_at = _now()
+        max_retries = int(row.max_retries or MAX_ATTEMPTS)
+        ext = append_attempt(
+            row.ext, url=row.source_url or "", platform=row.platform or "",
+            via_proxy=False, proxy="", error=str(e),
+            at=row.last_attempt_at.isoformat())
+        row.status = "failed"
+        if row.retry_count >= max_retries:
+            # 自动重试到顶：停止自动重试，转「需人工处理」，界面给手动重试入口
+            ext["manual_required"] = True
+            ext["exhausted_at"] = row.last_attempt_at.isoformat()
+            log_event(row.id, f"失败（已达 {max_retries} 次上限，需人工重试）："
+                              f"{row.last_error[:200]}")
+        else:
+            ext["manual_required"] = False
+            log_event(row.id, f"失败（第 {row.retry_count}/{max_retries} 次）："
+                              f"{row.last_error[:200]}")
+        row.ext = ext
         await session.commit()
-        log_event(row.id, f"失败：{row.last_error}")
         return {"ok": False, "id": row.id, "error": row.last_error}
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -568,6 +674,16 @@ async def _mark_failed(row_id: int, message: str) -> None:
             row.status = "failed"
             row.last_error = message[:500]
             row.retry_count = (row.retry_count or 0) + 1
+            row.last_attempt_at = _now()
+            max_retries = int(row.max_retries or MAX_ATTEMPTS)
+            ext = append_attempt(
+                row.ext, url=row.source_url or "", platform=row.platform or "",
+                via_proxy=False, proxy="", error=message,
+                at=row.last_attempt_at.isoformat())
+            ext["manual_required"] = row.retry_count >= max_retries
+            if ext["manual_required"]:
+                ext["exhausted_at"] = row.last_attempt_at.isoformat()
+            row.ext = ext
             await s.commit()
     except Exception as e:
         utils.logger.warning("[video_store] 标记失败记录出错 #%s: %s", row_id, e)
@@ -761,6 +877,32 @@ async def run_video_batch(limit: int = 5) -> Dict[str, Any]:
 _BATCH_LOCK = asyncio.Lock()
 
 
+async def retry_video(session, video_id: int) -> Dict[str, Any]:
+    """手动重试单条视频转储（界面入口）。
+
+    **只作用于失败项**：``uploaded`` 的直接跳过（不重新下载、不覆盖已成功的
+    对象），``uploading`` 的拒绝（正在跑）。重试即把 retry_count 归零、
+    清掉失败明细，重新交给后台批处理。
+    """
+    row = (await session.execute(
+        select(VideoAsset).where(VideoAsset.id == video_id)
+    )).scalar_one_or_none()
+    if row is None:
+        return {"ok": False, "error": "视频记录不存在"}
+    if row.status == "uploaded":
+        return {"ok": False, "skipped": True,
+                "error": "该视频已转储完成，重试已跳过"}
+    if row.status == "uploading":
+        return {"ok": False, "error": "该视频正在处理中，请先终止再重试"}
+    row.status = "pending"
+    row.retry_count = 0
+    row.last_error = None
+    row.ext = clear_attempts(row.ext)
+    await session.commit()
+    log_event(row.id, "人工重试：已重新排队")
+    return {"ok": True, "id": video_id, "status": "pending"}
+
+
 async def purge_video(session, video_id: int) -> Dict[str, Any]:
     """删除视频：先删 S3 对象，再删记录；对象删失败不阻断记录删除（同 delete_item 风格）。"""
     from tools.s3_client import delete_object
@@ -805,7 +947,13 @@ def video_fields(row: VideoAsset) -> Dict[str, Any]:
         "duration_sec": float(row.duration_sec) if row.duration_sec is not None else None,
         "checksum": row.checksum,
         "retry_count": row.retry_count,
+        "max_retries": row.max_retries,
         "last_error": row.last_error,
+        # 失败项的「时间 / 需人工」：界面据此展示并要求手动重试
+        "last_attempt_at": (row.last_attempt_at.isoformat()
+                            if row.last_attempt_at else None),
+        "manual_required": bool((row.ext or {}).get("manual_required")),
+        "attempts": list((row.ext or {}).get("attempts") or []),
         "uploaded_at": row.uploaded_at.isoformat() if row.uploaded_at else None,
         "created_at": row.created_at.isoformat() if row.created_at else None,
     }

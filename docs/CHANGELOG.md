@@ -5,6 +5,57 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-11] 新增：S3 转储失败自动改走 FETCH_PROXY 代理 + 3 次上限 + 人工重试入口
+
+现象：`media_backup` 里大批 failed（t66y 70k+），失败原因多为
+`ConnectError` / CDN 按出口 IP 回 403 / 吐防盗链 HTML；视频转储同样卡在
+「直连不通就整条失败」。此前只有 t66y 图片有专用代理变量
+`T66Y_IMAGE_FETCH_PROXY`，xhs / bilibili 等来源完全没有退路，且失败后
+只能在日志里看到一行错误，界面无法判断「该不该人工介入」。
+
+改动：
+- 新增 `tools/fetch_proxy.py`（图片备份与视频转储共用）：代理取
+  `FETCH_PROXY`，缺省 `http://192.168.10.38:11111`，设 `off/none/0` 关闭，
+  未配时兼容老变量 `T66Y_IMAGE_FETCH_PROXY`。
+- 统一策略 **直连优先、失败才走代理**：一轮「直连 + 代理」只算 1 次尝试；
+  换出口判定 `should_try_proxy`（连接层故障 / 401 / 403 / 407 / 429 / 5xx /
+  防盗链页 → 走代理；404 / 410 / 体积超限 → 不浪费代理请求）。
+- `media_backup._fetch_remote`：所有平台（t66y / xhs / bili / dy …）都走
+  两段取回，并新增内容类型校验（HTML/JSON 视为防盗链页）；代理请求连接
+  超时收紧到 5s，代理不可达时快速失败，不拖批处理。
+- `video_store._pull_source`（新增）：下载 / HLS 取流同一套直连→代理逻辑，
+  `_transcode_hls_url` 支持 `-http_proxy` + 环境变量双保险。
+- 次数与状态：单条最多 3 次（`max_retries`），到顶转 `failed` 并置
+  `ext.manual_required=true`（需人工处理），后台循环不再自动挑它；
+  未到顶按 60s→120s 指数退避继续自动重试。
+- 失败明细落库：新增列 `media_backup.last_attempt_at` /
+  `video_asset.last_attempt_at`，`ext.attempts[]` 逐次记录
+  「地址 / 来源 / 原因 / 是否经代理 / 时间」；成功转储后清空失败痕迹。
+- 重试只作用于失败项：`retry_failed` 增加状态白名单（failed/pending），
+  已 `uploaded` 即使被点名也跳过并计入 `skipped`；新增
+  `video_store.retry_video` 与 `POST /videos/{id}/retry`（uploaded 返回
+  skipped，uploading 拒绝）；`enqueue_video` 不再自动复活已达上限的记录。
+- 界面：图片备份记录新增「来源（平台 + 原始地址）/ 重试·时间 / 失败原因」
+  三列与「需人工处理」徽标，单条重试仅对 failed 显示；视频任务页新增
+  「重试」按钮。
+- compose：split / synology 两处加
+  `FETCH_PROXY: ${FETCH_PROXY:-http://192.168.10.38:11111}`，
+  `deploy/.env.example` 补说明。
+
+验证：
+- 新增 `tests/test_fetch_proxy_fallback.py` 15 例（默认/关闭代理、判定矩阵、
+  直连成功不碰代理、ConnectError 与 403 回退、404 不回退、两端都失败抛 502、
+  3 次到顶置 manual_required、视频 `_pull_source` 回退顺序、
+  `retry_failed` / `retry_video` 跳过已成功项）全绿；
+- `tests/test_s3_backup_read.py`、`tests/test_videos_api.py`、
+  `tests/test_xhs_video_pipeline.py` 连同上述共 42 例通过；
+- `tsc -b` + `vite build` 通过；全量测试 358 passed（14 个既有环境失败无关）。
+
+上线后操作：设置 `FETCH_PROXY` → 重启 library → 老库新列由 init_v2 自动补
+（`ADD COLUMN IF NOT EXISTS last_attempt_at`）→ 备份记录页点「重试失败项」，
+或对单条点重试；失败项会在三轮内自动「直连→代理」重试，仍失败则显示
+「需人工处理」。
+
 ## [2026-12-10] 修复：t66y 图片 URL 没切 S3 + 对象键按分区存放
 
 现象：详情页图片本身能加载，但 `image_s3_urls` 恒为空。

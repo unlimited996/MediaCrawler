@@ -51,6 +51,13 @@ function fmtBytes(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
+/** ISO 时间 → 「MM-DD HH:mm:ss」（列表里只看时刻，年份没意义） */
+function fmtTime(iso?: string | null): string {
+  if (!iso) return '-'
+  const s = iso.replace('T', ' ')
+  return s.length >= 19 ? s.slice(5, 19) : s
+}
+
 interface ConfigDraft {
   id?: number
   name: string
@@ -202,7 +209,13 @@ export function S3BackupView() {
 
   const retryM = useMutation({
     mutationFn: async () => (await api.post('/s3-backup/retry', {})).data,
-    onSuccess: (d: any) => { invalidateAll(); toast.success(`已重置 ${d?.reset ?? 0} 条失败项`) },
+    onSuccess: (d: any) => {
+      invalidateAll()
+      const skipped = d?.skipped ?? 0
+      toast.success(`已重置 ${d?.reset ?? 0} 条失败项`
+        + (d?.healed ? `，${d.healed} 条按 S3 事实自愈` : '')
+        + (skipped ? `，跳过 ${skipped} 条非失败记录` : ''))
+    },
   })
 
   const enqueueM = useMutation({
@@ -212,7 +225,12 @@ export function S3BackupView() {
 
   const retryItemM = useMutation({
     mutationFn: async (id: number) => (await api.post(`/s3-backup/items/${id}/retry`)).data,
-    onSuccess: () => { invalidateAll(); toast.success('已加入重试队列') },
+    onSuccess: (d: any) => {
+      invalidateAll()
+      if (d?.skipped) toast.info('该记录已成功转储，重试已跳过')
+      else if (!d?.reset) toast.info('该记录当前无需重试')
+      else toast.success('已加入重试队列')
+    },
   })
 
   const deleteItemM = useMutation({
@@ -715,10 +733,11 @@ export function S3BackupView() {
               <thead className="sticky top-0 bg-cyber-bg-panel text-cyber-text-muted">
                 <tr className="border-b border-cyber-border-subtle">
                   <th className="px-2 py-1.5 text-left">对象键</th>
-                  <th className="px-2 py-1.5 text-left">平台</th>
+                  <th className="px-2 py-1.5 text-left">来源</th>
                   <th className="px-2 py-1.5 text-left">状态</th>
                   <th className="px-2 py-1.5 text-left">大小</th>
-                  <th className="px-2 py-1.5 text-left">重试</th>
+                  <th className="px-2 py-1.5 text-left">重试 / 时间</th>
+                  <th className="px-2 py-1.5 text-left">失败原因</th>
                   <th className="px-2 py-1.5 text-left">操作</th>
                 </tr>
               </thead>
@@ -749,14 +768,53 @@ export function S3BackupView() {
                         </div>
                       </div>
                     </td>
-                    <td className="px-2 py-1.5 text-cyber-text-secondary">{it.platform || '-'}</td>
+                    <td className="px-2 py-1.5 text-cyber-text-secondary">
+                      <div className="font-mono">{it.platform || '-'}</div>
+                      {it.source_url && (
+                        <a href={it.source_url} target="_blank" rel="noreferrer"
+                           title={it.source_url}
+                           className="block max-w-[180px] truncate text-[10px] text-cyber-text-muted hover:text-cyber-neon-cyan hover:underline">
+                          {it.source_url}
+                        </a>
+                      )}
+                    </td>
                     <td className="px-2 py-1.5">
-                      <span className={`rounded border px-1.5 py-0.5 text-[10px] ${STATUS_LABEL[it.status]?.cls || ''}`}>
-                        {STATUS_LABEL[it.status]?.label || it.status}
-                      </span>
+                      <div className="flex flex-col items-start gap-0.5">
+                        <span className={`rounded border px-1.5 py-0.5 text-[10px] ${STATUS_LABEL[it.status]?.cls || ''}`}>
+                          {STATUS_LABEL[it.status]?.label || it.status}
+                        </span>
+                        {it.manual_required && (
+                          <span className="rounded border border-rose-500/40 bg-rose-500/10 px-1 py-0.5 text-[9px] text-rose-300">
+                            需人工处理
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-2 py-1.5 text-cyber-text-secondary">{fmtBytes(it.size_bytes || 0)}</td>
-                    <td className="px-2 py-1.5 text-cyber-text-muted">{it.retry_count}/{it.max_retries}</td>
+                    <td className="px-2 py-1.5 text-cyber-text-muted">
+                      <div>{it.retry_count}/{it.max_retries}</div>
+                      <div className="text-[10px] text-cyber-text-muted/80">
+                        {fmtTime(it.last_attempt_at)}
+                      </div>
+                    </td>
+                    <td className="max-w-[240px] px-2 py-1.5">
+                      {it.last_error ? (
+                        <span className="block truncate text-rose-300" title={it.last_error}>
+                          {it.last_error}
+                        </span>
+                      ) : (
+                        <span className="text-cyber-text-muted">-</span>
+                      )}
+                      {(it.attempts?.length || 0) > 0 && (
+                        <span className="text-[10px] text-cyber-text-muted"
+                              title={it.attempts!.map((a) =>
+                                `${fmtTime(a.at)} ${a.via_proxy ? `[代理] ` : '[直连] '}${a.error}`)
+                                .join('\n')}>
+                          失败 {it.attempts!.length} 次
+                          {it.last_fetch_via_proxy ? ' · 曾用代理' : ''}
+                        </span>
+                      )}
+                    </td>
                     <td className="px-2 py-1.5">
                       <div className="flex items-center gap-0.5">
                         {it.story_id ? (
@@ -777,8 +835,13 @@ export function S3BackupView() {
                                 })}>
                           <Smile className="h-3 w-3 text-cyber-neon-orange" />
                         </Button>
-                        {(it.status === 'failed' || it.status === 'pending') && (
-                          <Button size="icon" variant="ghost" title="重试" className="h-6 w-6"
+                        {it.status === 'failed' && (
+                          <Button size="icon" variant="ghost"
+                                  title={it.manual_required
+                                    ? '手动重试（自动重试已用尽）：重新下载并转储'
+                                    : '重试'}
+                                  className="h-6 w-6"
+                                  disabled={retryItemM.isPending}
                                   onClick={() => retryItemM.mutate(it.id)}>
                             <RotateCcw className="h-3 w-3 text-cyber-neon-cyan" />
                           </Button>
@@ -802,7 +865,7 @@ export function S3BackupView() {
                   </tr>
                 ))}
                 {items.length === 0 && (
-                  <tr><td colSpan={6} className="px-2 py-8 text-center text-cyber-text-muted">
+                  <tr><td colSpan={7} className="px-2 py-8 text-center text-cyber-text-muted">
                     暂无记录
                   </td></tr>
                 )}

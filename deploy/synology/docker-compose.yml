@@ -125,6 +125,8 @@ services:
       S3_INTERNAL_ENDPOINT: http://192.168.10.38:3900
       # 服务端取草榴图片域名不通时填代理；不填则直连（行为不变）
       T66Y_IMAGE_FETCH_PROXY: ${T66Y_IMAGE_FETCH_PROXY:-}
+      # 通用取媒体代理（图片/视频直连失败时的统一退路，本机即 OpenVPN 出口）
+      FETCH_PROXY: ${FETCH_PROXY:-http://192.168.10.38:11111}
       # ---- 服务互联 ----
       NACOS_ENABLED: "0"
       # Nacos 就在本机内网；当前 NACOS_ENABLED=0 走静态互联、不产生连接，

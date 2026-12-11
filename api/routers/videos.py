@@ -314,6 +314,28 @@ async def get_video(video_id: int):
         await engine.dispose()
 
 
+@router.post("/{video_id}/retry")
+async def retry_video(video_id: int):
+    """手动重试单条视频转储（失败项 / 需人工处理）。
+
+    只作用于失败项：已 uploaded 的返回 skipped=True 且不改动任何数据；
+    重置后立即在后台跑一批。
+    """
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        result = await store.retry_video(session, video_id)
+        if not result.get("ok"):
+            raise HTTPException(status_code=422,
+                                detail=result.get("error") or "重试失败")
+        _schedule_batch()
+        return result
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
 @router.delete("/{video_id}")
 async def delete_video(video_id: int):
     """删除记录并清除 S3 对象；对象删除失败不阻断（与 delete_item 一致）。"""

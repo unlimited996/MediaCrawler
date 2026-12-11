@@ -1,8 +1,10 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Ban, ChevronDown, ChevronRight, Film, Loader2, Play, RefreshCw, Terminal, Wifi,
+  Ban, ChevronDown, ChevronRight, Film, Loader2, Play, RefreshCw, RotateCcw,
+  Terminal, Wifi,
 } from 'lucide-react'
+import { toast } from 'sonner'
 import { videoApi, type VideoAssetRow } from '@/lib/api'
 import { formatBytes } from '@/lib/format'
 
@@ -84,6 +86,16 @@ function Row({ v, open, onToggle }: {
     mutationFn: () => videoApi.cancel(v.id),
     onSettled: () => qc.invalidateQueries({ queryKey: ['videoTasks'] }),
   })
+  const retryM = useMutation({
+    mutationFn: () => videoApi.retry(v.id),
+    onSuccess: (res) => {
+      if (res.data?.ok) toast.success('已重新排队')
+      else toast.info(res.data?.error || '未重试')
+    },
+    onError: (e: any) =>
+      toast.error(e?.response?.data?.detail || '重试失败'),
+    onSettled: () => qc.invalidateQueries({ queryKey: ['videoTasks'] }),
+  })
   const canCancel = v.status !== 'uploaded'
 
   return (
@@ -105,8 +117,38 @@ function Row({ v, open, onToggle }: {
         <span className="min-w-0 flex-1 truncate text-rose-300/90" title={v.last_error || ''}>
           {v.status === 'uploaded' ? (
             <span className="text-cyber-text-muted">{v.object_key || ''}</span>
-          ) : (v.last_error || '')}
+          ) : (
+            <>
+              {v.last_error || ''}
+              {(v.retry_count ?? 0) > 0 && (
+                <span className="ml-2 text-cyber-text-muted">
+                  {v.retry_count}/{v.max_retries ?? 3}
+                </span>
+              )}
+              {v.manual_required && (
+                <span className="ml-2 rounded border border-rose-500/40 bg-rose-500/10 px-1 py-0.5 text-[10px] text-rose-300">
+                  需人工处理
+                </span>
+              )}
+            </>
+          )}
         </span>
+        {v.status === 'failed' && (
+          <button
+            type="button"
+            disabled={retryM.isPending}
+            onClick={() => retryM.mutate()}
+            title={v.manual_required
+              ? '手动重试（自动重试已用尽）：重新下载并转储'
+              : '重试这条转储'}
+            className="inline-flex items-center gap-1 rounded border border-cyber-border-subtle px-2 py-0.5 text-[11px] text-cyber-neon-cyan hover:bg-cyan-500/10 disabled:opacity-30"
+          >
+            {retryM.isPending
+              ? <Loader2 className="h-3 w-3 animate-spin" />
+              : <RotateCcw className="h-3 w-3" />}
+            重试
+          </button>
+        )}
         <button
           type="button"
           disabled={!canCancel || cancelM.isPending}

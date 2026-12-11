@@ -587,6 +587,15 @@ export interface S3ConfigRow {
   created_at: string | null
 }
 
+export interface S3BackupAttempt {
+  at: string
+  platform: string
+  url: string
+  via_proxy: boolean
+  proxy: string
+  error: string
+}
+
 export interface S3BackupItem {
   id: number
   media_id: number
@@ -605,6 +614,13 @@ export interface S3BackupItem {
   max_retries: number
   next_retry_at: string | null
   last_error: string | null
+  /** 最近一次尝试时间（失败项的「时间」） */
+  last_attempt_at?: string | null
+  /** 自动重试已用尽，只能人工重试 */
+  manual_required?: boolean
+  /** 每次失败的明细（地址 / 来源 / 原因 / 是否经代理 / 时间） */
+  attempts?: S3BackupAttempt[]
+  last_fetch_via_proxy?: boolean
   uploaded_at: string | null
   created_at: string | null
 }
@@ -643,6 +659,15 @@ export interface VideoAssetRow {
   duration_sec: number | null
   object_url: string | null
   last_error: string | null
+  /** 自动重试次数 / 上限（到顶转「需人工处理」） */
+  retry_count?: number
+  max_retries?: number
+  /** 最近一次尝试时间（失败项的「时间」） */
+  last_attempt_at?: string | null
+  /** 自动重试已用尽，只能人工重试 */
+  manual_required?: boolean
+  /** 每次失败的明细（地址 / 来源 / 原因 / 是否经代理 / 时间） */
+  attempts?: S3BackupAttempt[]
   uploaded_at: string | null
   /** 已耗时（秒）：排队/处理中为至今，完成为总耗时 */
   elapsed_sec?: number | null
@@ -681,6 +706,10 @@ export const videoApi = {
   /** 终止单条转储（排队中/处理中都可以） */
   cancel: (id: number) =>
     api.post<{ ok: boolean; id: number; status: string }>(`/videos/${id}/cancel`),
+  /** 手动重试失败项（已完成的会被跳过，不会覆盖已成功转储的对象） */
+  retry: (id: number) =>
+    api.post<{ ok: boolean; id?: number; status?: string; error?: string;
+               skipped?: boolean }>(`/videos/${id}/retry`),
   /** 全部终止 */
   cancelAll: () =>
     api.post<{ ok: boolean; cancelled: number }>('/videos/cancel-pending'),
@@ -730,11 +759,13 @@ export const s3BackupApi = {
   enqueueMissing: () =>
     api.post<{ started: boolean }>('/s3-backup/enqueue-missing'),
   listItems: (params: { status?: string; platform?: string; story_id?: number;
+                        manual?: boolean;
                         page?: number; page_size?: number } = {}) =>
     api.get<{ items: S3BackupItem[]; total: number; page: number; page_size: number }>(
       '/s3-backup/items', { params }),
   retryItem: (id: number) =>
-    api.post<{ reset: number }>(`/s3-backup/items/${id}/retry`),
+    api.post<{ reset: number; healed: number; skipped: boolean }>(
+      `/s3-backup/items/${id}/retry`),
   deleteItem: (id: number) =>
     api.delete<{ success: boolean; object_deleted: boolean | null;
                  kept_for_refs: boolean }>(`/s3-backup/items/${id}`),

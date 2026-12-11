@@ -343,7 +343,11 @@ async def run_now(limit: int = Query(20, ge=1, le=200)):
 
 @router.post("/retry")
 async def retry(payload: Dict[str, Any] = Body(default={})):
-    """重试失败项：{ids: [..]} 指定单条，不带 ids 则全部 failed 重置。"""
+    """重试失败项：{ids: [..]} 指定单条，不带 ids 则全部 failed 重置。
+
+    只处理失败项：已 uploaded 的记录即使被点名也跳过（skipped），
+    不会重新下载或覆盖已成功转储的对象。
+    """
     from tools.media_backup import retry_failed, run_backup_batch
 
     ids = payload.get("ids") if isinstance(payload, dict) else None
@@ -352,7 +356,8 @@ async def retry(payload: Dict[str, Any] = Body(default={})):
     res = await retry_failed(ids)
     # 兼容旧版 int 返回（若有其它调用方）
     if isinstance(res, int):
-        res = {"reset": res, "healed": 0, "missing": res, "total": res}
+        res = {"reset": res, "healed": 0, "missing": res,
+               "skipped": 0, "total": res}
     if res.get("reset"):
         asyncio.create_task(run_backup_batch())
     return res
@@ -370,6 +375,7 @@ async def list_items(
     status: Optional[str] = None,
     platform: Optional[str] = None,
     story_id: Optional[int] = None,
+    manual: bool = Query(False, description="只看需人工处理的失败项"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=200),
 ):
@@ -387,6 +393,9 @@ async def list_items(
             q = q.where(MediaBackup.platform == platform)
         if story_id:
             q = q.where(MediaBackup.story_id == story_id)
+        if manual:
+            # 自动重试已用尽：状态 failed（后台不再挑它，只能人工重试）
+            q = q.where(MediaBackup.status == "failed")
         total = (await session.execute(
             select(func.count()).select_from(q.subquery()))).scalar() or 0
         rows = (await session.execute(
@@ -410,6 +419,9 @@ async def list_items(
 
 
 def _item_out(r: MediaBackup, story_title: Optional[str] = None) -> Dict[str, Any]:
+    ext = dict(r.ext or {})
+    retry_count = int(r.retry_count or 0)
+    max_retries = int(r.max_retries or 3)
     return {
         "id": r.id,
         "media_id": r.media_id,
@@ -424,10 +436,16 @@ def _item_out(r: MediaBackup, story_title: Optional[str] = None) -> Dict[str, An
         "mime_type": r.mime_type,
         "size_bytes": r.size_bytes,
         "status": r.status,
-        "retry_count": r.retry_count,
-        "max_retries": r.max_retries,
+        "retry_count": retry_count,
+        "max_retries": max_retries,
         "next_retry_at": r.next_retry_at.isoformat() if r.next_retry_at else None,
         "last_error": r.last_error,
+        # 失败明细（界面展示 地址/来源/原因/次数/时间/状态 的依据）
+        "last_attempt_at": r.last_attempt_at.isoformat() if r.last_attempt_at else None,
+        "manual_required": bool(ext.get("manual_required")) or (
+            r.status == "failed" and retry_count >= max_retries),
+        "attempts": list(ext.get("attempts") or []),
+        "last_fetch_via_proxy": bool(ext.get("last_fetch_via_proxy")),
         "uploaded_at": r.uploaded_at.isoformat() if r.uploaded_at else None,
         "created_at": r.created_at.isoformat() if r.created_at else None,
     }
@@ -435,13 +453,20 @@ def _item_out(r: MediaBackup, story_title: Optional[str] = None) -> Dict[str, An
 
 @router.post("/items/{item_id}/retry")
 async def retry_item(item_id: int):
-    """单条重试：重置后立即执行。"""
+    """单条手动重试：重置为 pending 并立即执行一批。
+
+    已成功（uploaded）的记录不会被重试：返回 skipped=True，前端提示即可。
+    """
     from tools.media_backup import retry_failed, run_backup_batch
 
-    n = await retry_failed([item_id])
-    if n:
+    res = await retry_failed([item_id])
+    if isinstance(res, int):  # 兼容旧返回
+        res = {"reset": res, "healed": 0, "missing": res,
+               "skipped": 0, "total": res}
+    if res.get("reset"):
         asyncio.create_task(run_backup_batch())
-    return {"reset": n}
+    res["skipped"] = bool(res.get("skipped"))
+    return res
 
 
 @router.post("/items/{item_id}/purge")

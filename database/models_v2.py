@@ -781,6 +781,8 @@ class MediaBackup(BaseV2, TimestampMixin):
     # 指数退避：下次可重试时间（pending 且到期才会被批处理选中）
     next_retry_at = Column(DateTime(timezone=True))
     last_error = Column(Text)
+    # 最近一次尝试时间（失败登记的「时间」；updated_at 无 onupdate，不能当它用）
+    last_attempt_at = Column(DateTime(timezone=True))
     uploaded_at = Column(DateTime(timezone=True))
 
     ext = Column(JsonType, nullable=False, default=dict)
@@ -829,6 +831,8 @@ class VideoAsset(BaseV2, TimestampMixin):
     retry_count = Column(Integer, nullable=False, server_default="0")
     max_retries = Column(Integer, nullable=False, server_default="3")
     last_error = Column(Text)
+    # 最近一次尝试时间（与图片备份同名同义，界面「失败时间」取这个）
+    last_attempt_at = Column(DateTime(timezone=True))
     uploaded_at = Column(DateTime(timezone=True))
 
     ext = Column(JsonType, nullable=False, default=dict)

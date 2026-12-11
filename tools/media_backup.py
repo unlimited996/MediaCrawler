@@ -17,6 +17,10 @@
 - 每张媒体一行 media_backup（uq media_id 幂等），pending → uploaded / failed
 - 失败指数退避（60s × 2^n，最多 max_retries 次），耗尽转 failed 待手动重试
 - 本地文件没了自动从 source_url 直取（httpx，带平台 Referer）
+- **取回失败自动换出口**：直连失败（连接层故障 / 403 / 5xx / 防盗链页）时
+  改用 FETCH_PROXY 通用代理重试一次，同一轮「直连+代理」仍只算一次尝试；
+  单条最多 3 次尝试，到顶转 failed 且 ext.manual_required=true（需人工处理），
+  失败明细（地址 / 来源 / 原因 / 次数 / 时间 / 状态）留在记录与 ext.attempts 里
 - 上传后 head_object 校验大小，不一致按失败处理
 """
 from __future__ import annotations
@@ -31,6 +35,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select
 
 from database.models_v2 import MediaAttachment, MediaBackup, S3Config
+from tools import fetch_proxy as _fetch_proxy
 from tools.content_store import MAX_INLINE_HASH_BYTES
 
 #: 启动时种子的默认配置（用户提供的 garage 实例）
@@ -409,47 +414,80 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-_PLATFORM_REFERER = {
-    "xhs": "https://www.xiaohongshu.com/",
-    "dy": "https://www.douyin.com/",
-    "ks": "https://www.kuaishou.com/",
-    "bili": "https://www.bilibili.com/",
-    "wb": "https://weibo.com/",
-    "tieba": "https://tieba.baidu.com/",
-    "zhihu": "https://www.zhihu.com/",
-    # 草榴：正文图走 CDN（image.acg.lol 等），带站点 Referer 更稳
-    "t66y": "https://can.tcp.pp.ua/",
-}
+#: 历史兼容：平台 Referer 表已抽到 tools/fetch_proxy.py（视频转储共用）
+_PLATFORM_REFERER = _fetch_proxy._PLATFORM_REFERER
 
 
-async def _fetch_remote(url: str, platform: str) -> bytes:
-    """本地文件缺失时，从平台远程地址直取（带头 Referer 过防盗链）。"""
+def _is_transport_error(exc: Exception) -> bool:
+    """连接层故障（可换出口重试）；HTTP 状态码错误不算。
+
+    httpx 的 ConnectError / ConnectTimeout / ReadTimeout / ReadError 等属于
+    TransportError；远端返回 4xx/5xx 不是异常，由其 status_code 单独判定。
+    """
+    return _fetch_proxy.is_transport_error(exc)
+
+
+async def _fetch_remote(url: str, platform: str,
+                        meta: Optional[Dict[str, Any]] = None) -> bytes:
+    """本地文件缺失时，从平台远程地址取回字节（带平台 Referer 过防盗链）。
+
+    策略是**直连优先、失败才走代理**（代理 = compose 的 FETCH_PROXY，
+    默认 http://192.168.10.38:11111）：
+
+      - 直连成功 → 返回，不碰代理；
+      - 直连失败且换出口有意义（连接层故障 / 401 / 403 / 429 / 5xx /
+        防盗链 HTML）→ 用代理重试一次；
+      - 404 / 410 / 体积超限这类换出口无效的错误 → 直接按失败处理。
+
+    xhs / bili / dy 的 CDN 会按出口 IP 回 403 或吐防盗链页，t66y 图床
+    在服务端网络常直接 ConnectTimeout——两者都在这里被代理接住。
+
+    :param meta: 可选出参；成功取回时写入 ``via_proxy`` / ``proxy``，
+                 供上层把「这次是靠代理救回来的」记进备份记录。
+    """
     import httpx
+    from tools import utils  # 局部导入：本模块其它 logger 调用点在各自函数内导入
 
-    headers = {
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                       "AppleWebKit/537.36 (KHTML, like Gecko) "
-                       "Chrome/131.0.0.0 Safari/537.36"),
-        "Referer": _PLATFORM_REFERER.get(platform or "", "https://www.baidu.com/"),
-    }
-    # 草榴图片域名在部分网络环境下服务端不可直连（浏览器能开、容器
-    # ConnectError）。允许显式指定取图代理；不配置时行为完全不变。
-    proxy = ""
-    if str(platform or "").lower() == "t66y":
-        proxy = (os.getenv("T66Y_IMAGE_FETCH_PROXY") or "").strip()
-    client_kwargs: Dict[str, Any] = {}
-    if proxy:
-        client_kwargs["proxy"] = proxy
-        utils.logger.info(f"[s3-backup] t66y 取图走代理：{proxy}")
+    headers = {"User-Agent": _fetch_proxy.UA,
+               "Referer": _fetch_proxy.referer_for(platform)}
+    candidates = _fetch_proxy.candidates()
+    last_exc: Optional[BaseException] = None
 
-    async with httpx.AsyncClient(timeout=60, follow_redirects=True,
-                                 trust_env=False, **client_kwargs) as client:
-        resp = await client.get(url, headers=headers)
-    if resp.status_code != 200:
-        raise RuntimeError(f"远端返回 {resp.status_code}")
-    if len(resp.content) > _MAX_REMOTE_BYTES:
-        raise RuntimeError(f"远端文件超过 {_MAX_REMOTE_BYTES // 1024 // 1024}MB 上限")
-    return resp.content
+    for idx, proxy in enumerate(candidates):
+        is_last = idx == len(candidates) - 1
+        kwargs: Dict[str, Any] = {"follow_redirects": True, "trust_env": False,
+                                  **_fetch_proxy.proxy_timeout_kwargs(proxy)}
+        if proxy:
+            kwargs["proxy"] = proxy
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code != 200:
+                raise _fetch_proxy.FetchError(
+                    f"远端返回 {resp.status_code}", status=resp.status_code,
+                    kind="http", url=url)
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if any(bad in ctype for bad in ("text/html", "application/json")):
+                raise _fetch_proxy.FetchError(
+                    f"远端返回非媒体内容（{ctype.split(';')[0] or '?'}），疑似防盗链页",
+                    status=resp.status_code, kind="content", url=url)
+            if len(resp.content) > _MAX_REMOTE_BYTES:
+                raise _fetch_proxy.FetchError(
+                    f"远端文件超过 {_MAX_REMOTE_BYTES // 1024 // 1024}MB 上限",
+                    kind="limit", url=url)
+            if meta is not None:
+                meta["via_proxy"] = bool(proxy)
+                meta["proxy"] = proxy
+            return resp.content
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if is_last or not _fetch_proxy.should_try_proxy(exc):
+                raise
+            utils.logger.info(
+                "[s3-backup] %s 直连失败(%s: %s)，改用代理 %s 重试：%s",
+                platform or "unknown", type(exc).__name__, str(exc)[:120],
+                _fetch_proxy.mask_proxy(candidates[-1]), url)
+    raise last_exc or RuntimeError("取回失败")  # pragma: no cover
 
 
 async def _upload_with_fallback(settings, *, local_path: str = "",
@@ -536,6 +574,8 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
     local_path = ""
     data: Optional[bytes] = None
     url_hit: Optional[Dict[str, Any]] = None
+    #: 本次取回是否靠代理救回（直连失败 → 代理成功时置位，失败登记要用）
+    fetch_meta: Dict[str, Any] = {}
     try:
         if media is not None and media.local_path and Path(media.local_path).is_file():
             local_path = str(media.local_path)
@@ -552,7 +592,8 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
                 checksum = url_hit.get("checksum") or ""
             else:
                 url_hit = None
-                data = await _fetch_remote(row.source_url, row.platform or "")
+                data = await _fetch_remote(row.source_url, row.platform or "",
+                                           fetch_meta)
                 checksum = hashlib.sha256(data).hexdigest()
                 size = len(data)
         else:
@@ -572,12 +613,13 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
                 row.uploaded_at = _now()
                 row.last_error = None
                 row.next_retry_at = None
+                row.last_attempt_at = _now()
                 ext = dict(row.ext or {})
                 ext["dedup_ref"] = True
                 ext["ref_source"] = canon.get("source") or "backup"
                 ext["original_key"] = backup_key_for_media(
                     media, row.platform or "", row.content_id or "") if media else row.object_key
-                row.ext = ext
+                row.ext = _fetch_proxy.clear_attempts(ext)
                 await session.commit()
                 return True, ""
 
@@ -599,9 +641,18 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
         row.uploaded_at = _now()
         row.last_error = None
         row.next_retry_at = None
+        row.last_attempt_at = _now()
         ext = dict(row.ext or {})
         ext.pop("dedup_ref", None)
-        row.ext = ext
+        if fetch_meta.get("via_proxy"):
+            # 靠代理救回来的那次值得留痕：下次同类失败可直接排查出口
+            ext["last_fetch_via_proxy"] = True
+            ext["last_fetch_proxy"] = _fetch_proxy.mask_proxy(
+                str(fetch_meta.get("proxy") or ""))
+        else:
+            ext.pop("last_fetch_via_proxy", None)
+            ext.pop("last_fetch_proxy", None)
+        row.ext = _fetch_proxy.clear_attempts(ext)
         # 自愈：历史表情包档案可能指着已被去重删掉的旧业务键。既然这次
         # 把内容重新固化到了规范键，就同步修正档案，避免以后每次都重传。
         try:
@@ -619,7 +670,10 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
         await session.commit()
         return True, ""
     except Exception as e:
-        return await _mark_failure(session, row, e)
+        return await _mark_failure(
+            session, row, e,
+            via_proxy=bool(fetch_meta.get("via_proxy")),
+            proxy=str(fetch_meta.get("proxy") or ""))
 
 
 
@@ -629,17 +683,39 @@ def _now():
     return datetime.now(timezone.utc)
 
 
-async def _mark_failure(session, row: MediaBackup, exc: Exception) -> Tuple[bool, str]:
-    """失败登记：指数退避；次数耗尽转 failed（保留记录待手动重试）。"""
+async def _mark_failure(session, row: MediaBackup, exc: Exception,
+                        *, via_proxy: bool = False,
+                        proxy: str = "") -> Tuple[bool, str]:
+    """失败登记：指数退避；次数耗尽转 failed（需人工处理，保留记录待手动重试）。
+
+    记录里必须留全四要素，管理页才能据此判断「这次失败该不该人工介入」：
+      - 地址 → row.source_url（记录原有列）
+      - 来源 → row.platform（记录原有列）
+      - 原因 → row.last_error + ext.attempts[-1].error
+      - 次数 → row.retry_count / row.max_retries
+      - 时间 → row.last_attempt_at（本次尝试时间）
+      - 状态 → row.status（pending=还会自动重试；failed=需人工）
+    """
     err = f"{type(exc).__name__}: {exc}"
+    max_retries = int(row.max_retries or _fetch_proxy.MAX_ATTEMPTS)
     row.retry_count = int(row.retry_count or 0) + 1
     row.last_error = err[:500]
-    if row.retry_count >= int(row.max_retries or 3):
-        row.status = "failed"
+    row.last_attempt_at = _now()
+
+    ext = _fetch_proxy.append_attempt(
+        row.ext, url=row.source_url or "", platform=row.platform or "",
+        via_proxy=via_proxy, proxy=proxy, error=err,
+        at=row.last_attempt_at.isoformat())
+    if row.retry_count >= max_retries:
+        row.status = "failed"          # 需人工处理：后台循环不再自动挑它
         row.next_retry_at = None
+        ext["manual_required"] = True
+        ext["exhausted_at"] = row.last_attempt_at.isoformat()
     else:
         row.status = "pending"
         row.next_retry_at = _now() + _backoff(row.retry_count)
+        ext["manual_required"] = False
+    row.ext = ext
     try:
         await session.commit()
     except Exception:
@@ -723,14 +799,18 @@ async def run_backup_batch(limit: int = _BATCH_LIMIT,
 
 
 async def retry_failed(ids: Optional[List[int]] = None):
-    """重试 failed 条目：先按 S3 事实自愈，剩下的才重置为 pending 重跑。
+    """重试失败项：先按 S3 事实自愈，剩下的才重置为 pending 重跑。
 
     线上出现过「记录标 failed 但对象其实已上传成功」（上传完成后写库那一步
     因连接抖动失败），盲目重置会重复下载已失效的 CDN 链接、再次 403。
     这里先用 object_key 做 head_object 校验：
       - 对象在（且大小一致）→ 直接转 uploaded，零下载零重传；
       - 对象不在 / 尺寸不符 → 重置 pending，后台重新下载上传。
-    返回 dict {reset, healed, missing, total}（历史 int 调用方见下方兼容）。
+
+    **只作用于失败项**：``uploaded`` / ``uploading`` / ``orphaned`` 的记录一律
+    跳过（不重下载、不覆盖已成功转储的对象），计入返回值的 ``skipped``。
+
+    返回 dict {reset, healed, missing, skipped, total}。
     """
     from config.db_config import resolve_config_db_type
     from database.db_session import get_async_engine
@@ -738,7 +818,9 @@ async def retry_failed(ids: Optional[List[int]] = None):
 
     engine = get_async_engine(resolve_config_db_type())
     if engine is None:
-        return {"reset": 0, "healed": 0, "missing": 0, "total": 0}
+        return {"reset": 0, "healed": 0, "missing": 0, "skipped": 0, "total": 0}
+    #: 允许人工重试的状态：失败（需人工）与待备份；已成功/上传中/待清理都不动
+    retryable = ("failed", "pending")
     try:
         from tools.s3_client import head_object
 
@@ -750,8 +832,12 @@ async def retry_failed(ids: Optional[List[int]] = None):
                 q = select(MediaBackup).where(MediaBackup.id.in_(ids))
             rows = (await session.execute(q)).scalars().all()
 
-            healed = reset = missing = 0
+            healed = reset = missing = skipped = 0
             for r in rows:
+                if (r.status or "") not in retryable:
+                    # 已成功转储（或正在上传/待清理）的记录绝不被重试波及
+                    skipped += 1
+                    continue
                 obj = None
                 if settings is not None and r.object_key:
                     try:
@@ -767,6 +853,8 @@ async def retry_failed(ids: Optional[List[int]] = None):
                         r.uploaded_at = _now()
                         r.last_error = None
                         r.next_retry_at = None
+                        r.last_attempt_at = _now()
+                        r.ext = _fetch_proxy.clear_attempts(r.ext)
                         if remote is not None:
                             r.size_bytes = int(remote)
                         healed += 1
@@ -775,11 +863,13 @@ async def retry_failed(ids: Optional[List[int]] = None):
                 r.retry_count = 0
                 r.next_retry_at = None
                 r.last_error = None
+                # 手动重试重开计数：失败明细清空，人工处理痕迹不残留
+                r.ext = _fetch_proxy.clear_attempts(r.ext)
                 reset += 1
                 missing += 1
             await session.commit()
-            return {"reset": reset, "healed": healed,
-                    "missing": missing, "total": len(rows)}
+            return {"reset": reset, "healed": healed, "missing": missing,
+                    "skipped": skipped, "total": len(rows)}
     finally:
         await engine.dispose()
 
@@ -1039,6 +1129,8 @@ async def backup_stats() -> Dict[str, Any]:
                 "uploading": by_status.get("uploading", {}).get("count", 0),
                 "uploaded": by_status.get("uploaded", {}).get("count", 0),
                 "failed": by_status.get("failed", {}).get("count", 0),
+                # failed 即「自动重试已用尽、需人工处理」的那批（界面用同一数字）
+                "manual_required": by_status.get("failed", {}).get("count", 0),
                 # orphaned：原帖已删但 S3 对象删除失败，待重试/手动清理
                 "orphaned": by_status.get("orphaned", {}).get("count", 0),
                 "uploaded_bytes": by_status.get("uploaded", {}).get("bytes", 0),

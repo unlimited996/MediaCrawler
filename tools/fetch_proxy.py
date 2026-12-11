@@ -1,0 +1,205 @@
+# -*- coding: utf-8 -*-
+"""通用取媒体代理（FETCH_PROXY）与失败退化策略。
+
+图片备份（tools/media_backup.py）与视频转储（tools/video_store.py）共用：
+下载阶段失败时（连接被拒 / 超时 / 大包被掐断 / CDN 按出口 IP 回 403 /
+防盗链 HTML 页），改用内网通用代理再试一次。
+
+代理地址取 compose 的 ``FETCH_PROXY``，缺省即群晖上的 OpenVPN 出口
+``http://192.168.10.38:11111``；把它设成 ``off`` / 空串可关闭退路
+（只想直连的部署）。
+
+三条硬约束：
+1. **先直连、失败才走代理**：代理是退路不是默认出口，正常抓取不增加
+   内网代理的带宽与延迟成本；同一轮「直连 + 代理」只算一次尝试。
+2. **单条最多 3 次尝试**（``MAX_ATTEMPTS``，媒体表 ``max_retries`` 列）：
+   到顶转 ``failed`` 并打 ``manual_required``（需人工处理），后台循环不再
+   自动挑它，只能人工重试。
+3. **重试只作用于失败项**：已 ``uploaded`` 的记录在重试入口处直接跳过，
+   不重新下载、不覆盖已成功转储的对象。
+"""
+from __future__ import annotations
+
+import os
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit, urlunsplit
+
+#: compose 中 FETCH_PROXY 的默认值（群晖内网通用出口）
+DEFAULT_FETCH_PROXY = "http://192.168.10.38:11111"
+#: 单条记录的自动尝试上限（含首次；到顶即转「需人工处理」）
+MAX_ATTEMPTS = 3
+#: 每条记录保留的失败尝试明细条数上限（写进 ext.attempts）
+ATTEMPT_KEEP = 10
+
+#: 这些值等价于「显式关闭代理退路」（留空不算：留空回落到默认地址）
+_DISABLED = {"0", "off", "none", "false", "no", "disable", "disabled"}
+
+#: 平台 Referer：图床/视频 CDN 普遍校验来源，缺了直接 403
+_PLATFORM_REFERER = {
+    "xhs": "https://www.xiaohongshu.com/",
+    "dy": "https://www.douyin.com/",
+    "ks": "https://www.kuaishou.com/",
+    "bili": "https://www.bilibili.com/",
+    "bilibili": "https://www.bilibili.com/",
+    "wb": "https://weibo.com/",
+    "tieba": "https://tieba.baidu.com/",
+    "zhihu": "https://www.zhihu.com/",
+    # 草榴：正文图走 CDN（image.acg.lol 等），带站点 Referer 更稳
+    "t66y": "https://can.tcp.pp.ua/",
+}
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+
+
+class FetchError(RuntimeError):
+    """取媒体失败：保留 HTTP 状态码与失败类别，决定要不要换出口重试。"""
+
+    def __init__(self, message: str, *, status: Optional[int] = None,
+                 kind: str = "http", url: str = ""):
+        super().__init__(message)
+        self.status = status
+        #: transport(连接层) / http(状态码) / content(防盗链页等) / limit(超限)
+        self.kind = kind
+        self.url = url
+
+
+def mask_proxy(url: str) -> str:
+    """日志/记录里展示代理时抹掉凭据（内网代理常带 user:pass）。"""
+    if not url:
+        return ""
+    try:
+        p = urlsplit(url)
+        if p.username or p.password:
+            host = p.hostname or ""
+            netloc = f"{host}:{p.port}" if p.port else host
+            return urlunsplit((p.scheme, f"***@{netloc}", p.path, p.query, ""))
+    except Exception:  # noqa: BLE001
+        return "***"
+    return url
+
+
+def proxy_url() -> str:
+    """当前通用代理地址；未配置或显式关闭返回空串。
+
+    优先 ``FETCH_PROXY``；老部署只配了 ``T66Y_IMAGE_FETCH_PROXY`` 时
+    沿用它（语义上就是同一个内网出口），两者都没写则用默认地址。
+    """
+    raw = os.getenv("FETCH_PROXY")
+    if raw is None:
+        raw = os.getenv("T66Y_IMAGE_FETCH_PROXY")
+    val = (raw or "").strip()
+    if val.lower() in _DISABLED:
+        return ""
+    return val or DEFAULT_FETCH_PROXY
+
+
+def proxy_timeout_kwargs(proxy: str) -> Dict[str, Any]:
+    """httpx 超时参数：走代理时连接超时收紧，代理不可用要立刻失败。
+
+    代理是内网地址，跨网络环境时可能完全不可达；若沿用 60s 的连接超时，
+    每个失败项都要多等一分钟才登记失败，批处理会被拖死。
+    """
+    import httpx
+
+    if proxy:
+        return {"timeout": httpx.Timeout(connect=5.0, read=60.0,
+                                         write=30.0, pool=10.0)}
+    return {"timeout": 60}
+
+
+def referer_for(platform: str) -> str:
+    return _PLATFORM_REFERER.get(str(platform or "").lower(),
+                                 "https://www.baidu.com/")
+
+
+def is_transport_error(exc: BaseException) -> bool:
+    """连接层故障（换出口可能有效）；HTTP 状态码错误不算在这里。"""
+    import httpx
+
+    return isinstance(exc, (httpx.TransportError, ConnectionError,
+                            TimeoutError, OSError))
+
+
+def should_try_proxy(exc: BaseException) -> bool:
+    """这次失败换出口还有没有意义。
+
+    - 连接层故障：直连不通，代理大概率能通 → 试；
+    - 401/403/407/408/429、5xx：出口 IP 被限流/地域封锁的典型表现 → 试；
+    - 防盗链 HTML、内容类型不对：换个出口常能拿到真图 → 试；
+    - 404 / 410 / 体积超限：换出口没意义 → 不试（直接按失败登记）。
+    """
+    if isinstance(exc, FetchError):
+        if exc.kind in ("transport", "content"):
+            return True
+        if exc.kind == "limit":
+            return False
+        code = int(exc.status or 0)
+        return code in (401, 403, 407, 408, 425, 429) or code >= 500
+    return is_transport_error(exc)
+
+
+def candidates() -> List[str]:
+    """尝试序列：``["", proxy]``；代理关闭时只有直连（空串代表直连）。"""
+    px = proxy_url()
+    return ["", px] if px else [""]
+
+
+def append_attempt(ext: Optional[Dict[str, Any]], *, url: str, platform: str,
+                   via_proxy: bool, proxy: str, error: str,
+                   at: str) -> Dict[str, Any]:
+    """把一次失败尝试追加到记录 ext.attempts（保留最近 N 条）。"""
+    out = dict(ext or {})
+    items = list(out.get("attempts") or [])
+    items.append({
+        "at": at,
+        "platform": platform or "",
+        "url": (url or "")[:1000],
+        "via_proxy": bool(via_proxy),
+        "proxy": mask_proxy(proxy) if via_proxy else "",
+        "error": (error or "")[:400],
+    })
+    out["attempts"] = items[-ATTEMPT_KEEP:]
+    return out
+
+
+def clear_attempts(ext: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """成功转储后清掉失败痕迹（manual_required 一并复位）。"""
+    out = dict(ext or {})
+    out.pop("attempts", None)
+    out.pop("manual_required", None)
+    out.pop("exhausted_at", None)
+    return out
+
+
+def attempts_of(ext: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return list((ext or {}).get("attempts") or [])
+
+
+def needs_manual(ext: Optional[Dict[str, Any]]) -> bool:
+    return bool((ext or {}).get("manual_required"))
+
+
+def platform_of_url(url: str) -> str:
+    """从媒体地址猜来源平台（记录里 platform 为空时的兜底）。"""
+    host = ""
+    try:
+        host = (urlsplit(url or "").hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if not host:
+        return "unknown"
+    table = (
+        ("xhscdn", "xhs"), ("xiaohongshu", "xhs"),
+        ("bilivideo", "bili"), ("bilibili", "bili"), ("hdslb", "bili"),
+        ("douyin", "dy"), ("douyinvod", "dy"), ("iesdouyin", "dy"),
+        ("kuaishou", "ks"), ("kwimgs", "ks"),
+        ("weibo", "wb"), ("sinaimg", "wb"),
+        ("tieba", "tieba"), ("baidu", "tieba"),
+        ("zhimg", "zhihu"), ("zhihu", "zhihu"),
+        ("t66y", "t66y"), ("acg.lol", "t66y"), ("tcp.pp.ua", "t66y"),
+    )
+    for marker, code in table:
+        if marker in host:
+            return code
+    return "unknown"
