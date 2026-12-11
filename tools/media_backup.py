@@ -556,6 +556,7 @@ async def backup_one(session, row: MediaBackup, settings) -> Tuple[bool, str]:
     同一 checksum 的处理用进程内锁串行，避免并发批次各自上传同一张图。
     """
     from tools import content_store as cs
+    from tools import utils  # 下方 dedup 日志用到；缺此导入会 NameError
     # 上传统一走 _upload_with_fallback（内网直连 + 公网回退）
 
     media = (await session.execute(

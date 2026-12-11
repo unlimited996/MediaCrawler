@@ -1,0 +1,81 @@
+# =============================================================================
+# OpenVPN 取图代理（Privoxy）—— 群晖内网部署
+#
+# 作用：jonoh/openvpn-proxy = OpenVPN 客户端 + Privoxy(8080) + nginx 同容器。
+#       进入 8080 端口的流量经 OpenVPN 隧道转发；library 容器的图片下载
+#       在直连失败时通过它重试（T66Y_IMAGE_FETCH_PROXY）。
+#
+# ⚠️ 安全边界（重要）：
+#   * Privoxy 没有认证功能 —— 8080 绝对不能映射到公网路由器/在群晖防火墙
+#     放行 WAN 侧，否则就是一台开放代理，会被扫描滥用。
+#     本文件用 "192.168.10.38:11111:8080" 只绑定 NAS 内网 IP，局域网外连不上。
+#   * 1.ovpn 含 CA、客户端证书、私钥、ta.key 四件套 —— 只放服务器本地目录，
+#     权限 600，**不要提交进 git**，不要打进任何镜像。
+#
+# ⚠️ 1.ovpn 必须去掉 IPv6 指令，否则容器会 fatal：
+#     注释掉 redirect-gateway 的 ipv6 参数、ifconfig-ipv6、block-ipv6，
+#     保留 `redirect-gateway def1`（默认路由走隧道），并加：
+#       pull-filter ignore "ifconfig-ipv6"
+#       pull-filter ignore "route-ipv6"
+#     否则日志报 `ip -6 addr add ... RTNETLINK Permission denied` 后 OpenVPN failed。
+#
+# 部署步骤（群晖 SSH）：
+#   1. sudo mkdir -p /volume1/docker/openvpn-proxy/conf && sudo chmod 700 /volume1/docker/openvpn-proxy
+#   2. 把改好的 1.ovpn 上传为 .../conf/client.conf，chmod 600
+#      （镜像只读 /etc/openvpn/ 下的 *.conf，扩展名必须是 .conf）
+#   3. compose 文件放 /volume1/docker/openvpn-proxy/compose.yaml，然后
+#      cd /volume1/docker/openvpn-proxy && docker compose up -d
+#   4. 验证隧道： docker exec openvpn-proxy sh -c \
+#        'http_proxy=http://127.0.0.1:8080 wget -q -T 20 -O- http://ipinfo.io/ip'
+#      应返回 VPN 出口 IP（如 43.133.201.74，不是 NAS 局域网 IP）
+#
+# library 侧接线（mediacrawler compose 的 library 服务加一条环境变量，然后 up -d 重建）：
+#      FETCH_PROXY: http://192.168.10.38:11111      # 通用取媒体代理（推荐）
+#      T66Y_IMAGE_FETCH_PROXY: http://192.168.10.38:11111   # 老变量，仍被兼容
+#      代码语义（tools/fetch_proxy.py，图片备份与视频转储共用）：
+#      先直连，失败才改用代理；连接层故障（ConnectError/Timeout/ReadError）、
+#      401/403/429/5xx、防盗链 HTML 都会触发改出口，404/超限不触发。
+#      单条失败记录最多尝试 3 次（每轮「直连+代理」算一次），到顶转
+#      「需人工处理」，只能在备份记录界面手动重试。
+#      图床防盗链需带 Referer（代码已内置 https://can.tcp.pp.ua/ 等平台表，
+#      实测带 Referer 经代理取图返回 200）。
+# =============================================================================
+
+services:
+  openvpn-proxy:
+    image: jonoh/openvpn-proxy:latest
+    container_name: openvpn-proxy
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN            # 建 tun 设备必须
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      # 镜像启动时若宿主没有 /dev/net/tun 会自动创建
+      CREATE_TUN_DEVICE: "true"
+      # LAN 网段不走 VPN 隧道，响应才回得来（回包被 redirect-gateway
+      # 劫持进隧道就断了）。⚠️ 该镜像只吃单值：分号/空格多值会报
+      # `either "to" is duplicate, or "..." is a garbage` 启动失败。
+      # Docker 网桥 172.18.0.0/16 已被默认路由覆盖，无需单列。
+      LOCAL_NETWORK: 192.168.0.0/16
+      # 隧道丢包约 1/3，解析慢或失败会让 Privoxy 直接 503；
+      # 固定用公共 DNS（ovpn 里 dhcp-option 推的同款）
+      DNS: 8.8.8.8
+    volumes:
+      # DSM 不会自动创建宿主目录，先按顶部步骤 mkdir 并放入 1.ovpn
+      - /volume1/docker/openvpn-proxy/conf:/etc/openvpn:ro
+    ports:
+      # 只绑 NAS 内网 IP：容器内 Privoxy 固定监听 8080
+      - "192.168.10.38:11111:8080"
+    healthcheck:
+      # 两条都要过：进程在 + 经代理能出到公网（隧道断了会 fail → restart）
+      test: ["CMD", "sh", "-c", "pgrep openvpn >/dev/null && http_proxy=http://127.0.0.1:8080 wget -q -T 20 -O /dev/null http://www.gstatic.com/generate_204"]
+      interval: 60s
+      timeout: 30s
+      retries: 3
+      start_period: 90s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
