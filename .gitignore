@@ -219,3 +219,7 @@ _t_*.json
 # 验证截图（不入库）
 prod_*.png
 cdp_new_ui.png
+
+# 运维脚本运行产物（迁移/purge 清单与日志）
+migrate_t66y_s3.jsonl
+purge_manifest_*.txt

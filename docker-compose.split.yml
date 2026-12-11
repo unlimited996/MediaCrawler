@@ -72,9 +72,10 @@ services:
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
         SKIP_WEBUI_BUILD: ${SKIP_WEBUI_BUILD:-0}
-        # library 只装 requirements-core.txt：不含 Playwright / opencv /
-        # matplotlib / pandas / numpy，所以这里没有浏览器相关参数
-        # （target=library 走不到 browser-runtime 那一层）。
+        # library 虽以 requirements-core 为主，app-library 层仍会装 Playwright
+        # （其它平台扫码登录要用）；浏览器从官方 CDN 下载跨境极慢（206MB 要
+        # 30+ 分钟且常中断），改用 npmmirror 镜像源。
+        PLAYWRIGHT_DOWNLOAD_HOST: ${PLAYWRIGHT_DOWNLOAD_HOST:-https://cdn.npmmirror.com/binaries/playwright}
         # 国内构建换 apt / pip 源（CI 不经过 compose，仍用 Dockerfile 默认官方源）
         APT_MIRROR: ${APT_MIRROR:-mirrors.ustc.edu.cn}
         PIP_INDEX_URL: ${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
