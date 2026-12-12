@@ -50,6 +50,10 @@
     python -m tools.t66y_video_relink --apply         # 重抓 + 写库 + 入队(deferred)
     python -m tools.t66y_video_relink --apply --limit 100
     python -m tools.t66y_video_relink --release       # 容器更新后：deferred → pending
+    python -m tools.t66y_video_relink --apply --offline  # 完全不联网，只用已存正文
+
+`--offline` 用于**站点已开始限流**时收尾：链接从已存 `content_html` 解析
+（与上次抓取时一致），仍然完成「恢复占位 + 入队」，只是不刷新链接。
 """
 from __future__ import annotations
 
@@ -132,11 +136,12 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
             if not rows:
                 return stats
 
-            http = T66yHttpSession(
-                request_interval=args.interval,
-                max_retries=max(0, args.max_retries),
-            )
-            await http.start()
+            if not args.offline:
+                http = T66yHttpSession(
+                    request_interval=args.interval,
+                    max_retries=max(0, args.max_retries),
+                )
+                await http.start()
 
             cooldown = float(args.cooldown)
             consecutive_limited = 0
@@ -144,34 +149,45 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
                 if args.apply is False:
                     # dry-run 也要走网络，但只统计不写库
                     pass
-                t0 = time.monotonic()
                 videos: List[str] = []
                 used_fallback = False
-                try:
-                    info = await _crawl_one(http, row, args.max_retries)
-                    videos = info["videos"]
-                    stats["crawled"] += 1
-                    consecutive_limited = 0
-                except RateLimitError as e:
-                    stats["rate_limited"] += 1
-                    consecutive_limited += 1
-                    _log(f"  ! 限流：tid={row.item_key} {e}")
-                    if consecutive_limited >= args.max_consecutive:
-                        stats["aborted"] = True
-                        _log(f"连续 {consecutive_limited} 条限流，熔断停止；"
-                             f"已处理的已落库，下次可续跑")
-                        break
-                    # 全批暂停（指数冷却，封顶 600s）
-                    pause = min(600.0, cooldown * (2 ** (consecutive_limited - 1)))
-                    stats["pauses"] += 1
-                    _log(f"  整批暂停 {pause:.0f}s 后继续（第 {consecutive_limited} 次）")
-                    await asyncio.sleep(pause)
+                if args.fix_text:
+                    body = row.content_html or ""
+                    if body:
+                        row.content_text = strip_tags(
+                            strip_video_fallback(body, VIDEO_PLACEHOLDER))
+                        row.summary = (row.content_text or "")[:200]
+                        stats["updated"] += 1
+                    continue
+                if args.offline:
+                    # 不联网：直接用已存正文，等价于「上次抓取时的链接」
                     videos = extract_videos(row.content_html or "")
                     used_fallback = True
-                except Exception as e:  # noqa: BLE001
-                    _log(f"  ! 抓取失败：tid={row.item_key} {type(e).__name__}: {e}")
-                    videos = extract_videos(row.content_html or "")
-                    used_fallback = True
+                else:
+                    try:
+                        info = await _crawl_one(http, row, args.max_retries)
+                        videos = info["videos"]
+                        stats["crawled"] += 1
+                        consecutive_limited = 0
+                    except RateLimitError as e:
+                        stats["rate_limited"] += 1
+                        consecutive_limited += 1
+                        _log(f"  ! 限流：tid={row.item_key} {e}")
+                        if consecutive_limited >= args.max_consecutive:
+                            stats["aborted"] = True
+                            _log(f"连续 {consecutive_limited} 条限流，熔断停止；"
+                                 f"已处理的已落库，可用 --offline 收尾")
+                            break
+                        pause = min(600.0, cooldown * (2 ** (consecutive_limited - 1)))
+                        stats["pauses"] += 1
+                        _log(f"  整批暂停 {pause:.0f}s 后继续（第 {consecutive_limited} 次）")
+                        await asyncio.sleep(pause)
+                        videos = extract_videos(row.content_html or "")
+                        used_fallback = True
+                    except Exception as e:  # noqa: BLE001
+                        _log(f"  ! 抓取失败：tid={row.item_key} {type(e).__name__}: {e}")
+                        videos = extract_videos(row.content_html or "")
+                        used_fallback = True
 
                 if used_fallback:
                     stats["fallback"] += 1
@@ -279,6 +295,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="连续多少条限流后熔断停止")
     parser.add_argument("--refresh", action="store_true",
                         help="连已有 video_urls 的帖子也重抓（默认只补缺失）")
+    parser.add_argument("--fix-text", action="store_true",
+                        help="只按已存正文重算 content_text（[视频] 占位），不抓取也不入队")
+    parser.add_argument("--offline", action="store_true",
+                        help="不联网，只解析已存 content_html（限流时收尾用）")
     parser.add_argument("--release", action="store_true",
                         help="把 deferred 队列放行为 pending（容器更新后执行）")
     args = parser.parse_args(argv)
