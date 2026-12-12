@@ -189,6 +189,14 @@ def _match_div(html: str, start: int) -> Tuple[str, int]:
 _IMG_RE = re.compile(r"<img\b[^>]*>", re.I)
 #: `<video ...>fallback</video>` 整段（站点写法：`<video src='x.mp4' controls='controls'>`）
 _VIDEO_TAG_RE = re.compile(r"<video\b[^>]*>", re.I)
+#: 藏在 iframe / onclick 里的视频直链，形如
+#:   <iframe data-src="https://imgly.net/i/2026/10/27/9d08d0f2.mp4">
+#:   <a onclick="getElementById('iframe1').src='https://pomf2.lain.la/f/xxx.mp4#iframeload'">
+#: 站点用「点击后把 iframe 的 src 换上去」的懒加载写法，正文里没有 <video>，
+#: 只按 <video> 标签找会整帖漏掉（实测 86 帖）。
+#: 只认 src / data-src —— 不认 href，避免把「下载整部片子」的超大链接收进队列。
+_MP4_ATTR_RE = re.compile(
+    r"""(?:src|data-src)\s*=\s*["']([^"']+\.mp4(?:\s*[?#][^"']*)?)["']""", re.I)
 _ATTR_RE = re.compile(r"([a-zA-Z_][\w-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))")
 #: 站点自己的表情/图标/占位图，不是帖子图片
 _CHROME_URL_MARKERS = (
@@ -246,25 +254,35 @@ def extract_images(fragment: str, base_url: str = "") -> List[str]:
 
 
 def extract_videos(fragment: str, base_url: str = "") -> List[str]:
-    """从正文 HTML 提取视频直链。
+    """从正文 HTML 提取视频直链（按出现顺序去重）。
 
-    站点正文里的视频写法是（单引号属性）：
+    覆盖两种写法：
+
+    1. **标准内嵌**（单双引号都认）：
 
         <video src='https://imgly.net/i/2026/05/02/b2f6b1d4.mp4'
-               controls='controls' loop='true'>您的浏览器不支持 video 标签。</video>
+               controls='controls'>您的浏览器不支持 video 标签。</video>
 
-    标签内的「您的浏览器不支持 video 标签」是**给不支持 video 的浏览器看的
-    兜底文案**，`strip_tags()` 抽正文时会把它当成正文留下 —— 这就是详情页
-    出现这句话、却看不到视频的原因。
+    2. **懒加载 iframe / onclick**（正文里没有 `<video>`，只按标签找会整帖漏掉）：
 
-    取址顺序：`src` → `data-src` → `data-original`（懒加载写法）。
-    相对地址按 base_url 补全，按 URL 去重、保持正文出现顺序。
+        <iframe data-src="https://imgly.net/i/2026/10/27/9d08d0f2.mp4">
+        <a onclick="getElementById('iframe1').src='https://pomf2.lain.la/f/x.mp4#iframeload'">
+
+    取址顺序：`src` → `data-src` → `data-original`；相对地址按 base_url 补全。
     """
-    urls: List[str] = []
-    for tag in _VIDEO_TAG_RE.findall(fragment or ""):
-        attrs = _img_attrs(tag)
+    fragment = fragment or ""
+    hits: List[tuple] = []          # (位置, 原始地址)，最后按位置排序还原正文顺序
+    for m in _VIDEO_TAG_RE.finditer(fragment):
+        attrs = _img_attrs(m.group(0))
         raw = (attrs.get("src") or attrs.get("data-src")
                or attrs.get("data-original") or "").strip()
+        if raw:
+            hits.append((m.start(), raw))
+    for m in _MP4_ATTR_RE.finditer(fragment):
+        hits.append((m.start(), m.group(1).strip()))
+
+    urls: List[str] = []
+    for _, raw in sorted(hits):
         if not raw:
             continue
         url = normalize_url(raw, base_url) if base_url else raw

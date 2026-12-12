@@ -64,7 +64,7 @@ import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 
 from database.models_t66y_cdp import T66yCdpItem, T66yCdpItemDeleted
 from media_platform.t66y.exception import RateLimitError
@@ -85,7 +85,10 @@ async def _select_targets(session, *, only_missing: bool, limit: int) -> List[T6
     deleted = select(T66yCdpItemDeleted.item_key)
     stmt = (
         select(T66yCdpItem)
-        .where(T66yCdpItem.content_html.ilike("%<video%"))
+        # 两种写法都要扫：<video> 内嵌，以及 iframe/onclick 里藏的 .mp4
+        # （后者正文没有 <video> 标签，只按标签筛会整帖漏掉）。
+        .where(or_(T66yCdpItem.content_html.ilike("%<video%"),
+                   T66yCdpItem.content_html.ilike("%.mp4%")))
         .where(T66yCdpItem.item_key.not_in(deleted))
         .order_by(T66yCdpItem.id)
     )
@@ -119,7 +122,8 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
     store = T66yCdpStore()
     stats: Dict[str, Any] = {
         "targets": 0, "crawled": 0, "fallback": 0, "updated": 0,
-        "enqueued": 0, "skipped": 0, "failed": 0, "rate_limited": 0,
+        "enqueued": 0, "skipped": 0, "failed": 0, "no_video": 0,
+        "rate_limited": 0,
         "pauses": 0, "videos": 0, "aborted": False,
     }
     started = time.monotonic()
@@ -192,8 +196,9 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
                 if used_fallback:
                     stats["fallback"] += 1
                 if not videos:
-                    stats["failed"] += 1
-                    _log(f"  - tid={row.item_key} 没有解析到视频链接，跳过")
+                    # 正文里只有文件名/缩略图提及（如 "File name....mp4"），
+                    # 不是可播视频 —— 计入 no_video，不算失败。
+                    stats["no_video"] += 1
                     continue
 
                 stats["videos"] += len(videos)
@@ -320,7 +325,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     print(f"链接已更新    {stats['updated']}")
     print(f"入队行(deferred) {stats['enqueued']}（每段视频一行）")
     print(f"视频链接总数  {stats['videos']}")
-    print(f"失败/无链接   {stats['failed']}")
+    print(f"无视频(正常跳过) {stats['no_video']}")
+    print(f"失败          {stats['failed']}")
     print(f"耗时          {stats.get('elapsed_sec', 0)}s")
     if stats["aborted"]:
         print("⚠ 因连续限流提前熔断，未处理的帖子保持原样，可直接重跑续上")

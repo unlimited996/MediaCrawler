@@ -5,6 +5,30 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 修复：iframe / onclick 里的视频漏识别（86 帖）
+
+现象：按 `<video>` 标签筛选，全站只有 1479 帖被认定「含视频」，但抽样发现
+还有一类正文里根本没有 `<video>` 标签：
+
+```html
+<iframe src="about:blank" data-src="https://imgly.net/i/2026/10/27/9d08d0f2.mp4">
+<a onclick="getElementById('iframe1').src='https://pomf2.lain.la/f/x.mp4#iframeload'">
+```
+
+站点用「点击后把 iframe 的 src 换上去」的懒加载写法，视频直链藏在
+`src` / `data-src` 属性里 —— 只按标签找会整帖漏掉（实测 86 帖 / 165 段）。
+
+改动：
+- `parser.extract_videos` 增加 `_MP4_ATTR_RE`（只认 `src` / `data-src`，
+  不认 `href`，避免把「下载整部片子」的超大链接收进队列），
+  按标签位置排序合并，保持正文顺序去重；容忍 `xxx.mp4 #iframeload` 里的空格。
+- `tools/t66y_video_relink` 的选帖条件从 `<video>` 扩到 `<video> 或 .mp4`；
+  新增 `no_video` 计数，把「正文只提到文件名（File name....mp4）/缩略图
+  （xxx.mp4.jpg）」与「真失败」区分开。
+- 结果：识别帖子 1479 → **1552**，链接 16502 → **16668**，队列与链接 1:1 对齐；
+  剩余 13 帖为 `xxx.mp4_*.gif` 缩略图误报，无真实漏识别。
+
+
 ## [2026-12-12] 新增：草榴正文视频转储 S3 + 详情页按原位置播放；页面整体对齐小红书
 
 现象：草榴详情页看不到视频，只显示一句「您的浏览器不支持 video 标签」。
