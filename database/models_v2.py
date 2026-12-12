@@ -839,7 +839,12 @@ class VideoAsset(BaseV2, TimestampMixin):
     schema_ver = Column(Integer, nullable=False, server_default="1")
 
     __table_args__ = (
-        Index("uq_video_asset_content", "platform", "content_id", unique=True),
+        # 2026-12-12：从 (platform, content_id) 放宽到含 source_url ——
+        # 草榴一条帖子正文里可能有几十段视频（实测最多 106 段），
+        # 只按帖子去重会把除第一段之外的视频全部丢掉。
+        # 去重仍由 enqueue_video 负责（非 t66y 平台按帖子找行，行为不变）。
+        Index("uq_video_asset_content", "platform", "content_id", "source_url",
+              unique=True),
         Index("idx_video_asset_story", "story_id"),
         Index("idx_video_asset_status", "status"),
     )

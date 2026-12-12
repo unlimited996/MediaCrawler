@@ -198,29 +198,48 @@ async def ensure_bucket(settings) -> None:
 
 async def enqueue_video(session, *, platform: str, content_id: str,
                         source_url: str, story_id: Optional[int] = None,
-                        backup_urls: Optional[List[str]] = None) -> Optional[int]:
+                        backup_urls: Optional[List[str]] = None,
+                        status: str = "pending",
+                        ext: Optional[Dict[str, Any]] = None) -> Optional[int]:
     """登记一条待转储视频。同 (platform, content_id) 幂等：已存在只补候选直链。
 
     抓取侧在「开关打开」时调用，只写一行、不发任何视频请求，不阻塞抓取。
+
+    Args:
+        status: 初始状态。默认 ``pending``（批处理会立刻领取并开始下载）；
+            传 ``deferred`` 表示「只登记、先不下载」—— ``claim_pending``
+            只领取 pending/failed，deferred 会一直躺在队列里等人工放行
+            （见 tools/t66y_video_relink.py --release）。
+        ext:    附加元信息（如来源页面 URL、回填时间），并入 row.ext。
     """
     content_id, source_url = str(content_id or ""), str(source_url or "").strip()
     if not content_id or not source_url:
         return None
+    # 草榴一条帖子可能有多段视频（正文里多个 <video>），按 source_url 各成一行；
+    # 其它平台（小红书等）一条内容只有一个视频，仍按 (platform, content_id) 定位，
+    # 这样同一个帖子重复登记只会补候选直链，不会凭空多出一行。
+    conds = [VideoAsset.platform == platform, VideoAsset.content_id == content_id]
+    if str(platform).lower() == "t66y":
+        conds.append(VideoAsset.source_url == source_url)
     row = (await session.execute(
-        select(VideoAsset).where(VideoAsset.platform == platform,
-                                 VideoAsset.content_id == content_id)
-    )).scalar_one_or_none()
+        select(VideoAsset).where(*conds).order_by(VideoAsset.id).limit(1)
+    )).scalars().first()
     if row is None:
         row = VideoAsset(
             platform=platform, content_id=content_id, story_id=story_id,
             source_url=source_url, backup_urls=list(backup_urls or []),
-            status="pending", bucket=VIDEO_BUCKET,
+            status=status or "pending", bucket=VIDEO_BUCKET,
+            ext=dict(ext or {}),
         )
         session.add(row)
         await session.flush()
         return row.id
     if story_id and not row.story_id:
         row.story_id = story_id
+    if ext:
+        merged = dict(row.ext or {})
+        merged.update(ext)
+        row.ext = merged
     urls = list(row.backup_urls or [])
     for u in [source_url, *(backup_urls or [])]:
         if u and u not in urls and u != row.source_url:

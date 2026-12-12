@@ -775,14 +775,17 @@ _MEDIA_TOKEN_RE = re.compile(r"<video\b[^>]*>|<img\b[^>]*>", re.I)
 _VIDEO_BLOCK_RE = re.compile(r"<video\b[^>]*>.*?</video\s*>", re.I | re.S)
 
 
-def strip_video_fallback(fragment: str) -> str:
-    """去掉 `<video>` 整段（含「您的浏览器不支持 video 标签」兜底文案）。
+def strip_video_fallback(fragment: str, placeholder: str = "") -> str:
+    """把 `<video>` 整段替换成占位符（默认直接去掉）。
 
     只在**抽纯文本**时用：正文 HTML 要保留视频标签给前端渲染播放器，
     但纯文本里那句兜底文案不是帖子内容，留着就会在详情页正文里出现
     「您的浏览器不支持 video 标签」——正是用户反馈的那个现象。
+
+    `placeholder` 非空时用它顶替视频位置（如 `[视频]`），
+    让纯文本视图仍能看出「这里原本有一段视频」。
     """
-    return _VIDEO_BLOCK_RE.sub("\n", fragment or "")
+    return _VIDEO_BLOCK_RE.sub(placeholder or "\n", fragment or "")
 
 
 def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
