@@ -352,7 +352,11 @@ class CrawlerManager:
             return {"mode": "error", "message": str(e)}
 
         # Log start information
-        entry = self._create_log_entry(f"Starting crawler: {' '.join(cmd)}", "info")
+        # 全量命令 + 敏感值打码：原来 `' '.join(cmd)` 会把 --cookies 原文写进
+        # 日志（登录态泄露）；与定时任务侧共用 tools/cmd_mask.py 同一套口径。
+        from tools.cmd_mask import mask_command
+
+        entry = self._create_log_entry(f"Starting crawler: {mask_command(cmd)}", "info")
         await self._push_log(entry)
 
         try:

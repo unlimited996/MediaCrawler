@@ -48,6 +48,16 @@ services:
       SERVICE_PORT: "8001"
       PORT: "8001"
       WORKER_ENABLED: "1"
+      # ---- 浏览器运行环境（必须与 deploy/synology 那份一致）----
+      # 容器内没有 X server：配置页/任务选项/环境变量任一处写成有头，Chromium
+      # 都会在启动阶段直接退出（Missing X server or $DISPLAY）。
+      # 代码侧已在 config + 共享启动点做了强制无头兜底，这里仍显式声明，
+      # 让「镜像 ENV / compose / 配置页」三者口径统一，排障时不用猜。
+      HEADLESS: "true"
+      # 小红书 CDP 连的是宿主/局域网里开着远程调试的 Chrome；容器里没有，
+      # 开着只会白等 20~60s 再回退，回退路径也更容易踩到无头问题。
+      XHS_ENABLE_CDP_MODE: "false"
+      XHS_CDP_CONNECT_EXISTING: "false"
     volumes:
       - ./logs:/app/logs
       - ./data:/app/data
@@ -94,6 +104,9 @@ services:
       SERVICE_PORT: "8081"
       PORT: "8081"
       GATEWAY_ENABLED: "1"
+      # library 也会起浏览器（WebUI 扫码登录 / PDF 本地渲染），同样必须无头
+      HEADLESS: "true"
+      PLAYWRIGHT_NO_SANDBOX: "1"
       # 容器内直连 crawler 服务的兜底地址（Nacos 正常时优先用 Nacos 发现）
       CRAWLER_BASE_URL: http://crawler:8001
       # PDF 导出后端：auto=本进程有 Playwright 就本地渲染，否则委托 crawler。

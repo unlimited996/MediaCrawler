@@ -573,7 +573,14 @@ async def launch_persistent_context_with_recovery(
     """
     from pathlib import Path
 
+    from .browser_env import enforce_kwargs
     from .proc_lock import acquire_lock, release_lock
+
+    # 无头兜底（2026-12-12）：这里是所有 persistent context 的**唯一出口**
+    # （xhs 抓取、WebUI 扫码登录等）。即使调用方硬编码 headless=False，
+    # 在无图形环境里也会被收敛成无头 —— 否则 Chromium 直接起不来。
+    kwargs = enforce_kwargs(kwargs, reason=f"persistent_context({user_data_dir})",
+                            logger=logger)
 
     profile = Path(user_data_dir).expanduser().absolute()
     profile.mkdir(parents=True, exist_ok=True)

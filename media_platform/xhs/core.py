@@ -46,6 +46,7 @@ from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
 from tools import anti_risk, utils
+from tools.browser_env import resolve_headless
 from tools.crawler_util import (
     chromium_launch_kwargs,
     launch_persistent_context_with_recovery,
@@ -274,8 +275,9 @@ class XiaoHongShuCrawler(AbstractCrawler):
                     auto_close=bool(getattr(config, "XHS_AUTO_CLOSE_BROWSER",
                                            config.AUTO_CLOSE_BROWSER)),
                 )
-                self._browser_headless_actual = bool(
-                    getattr(config, "XHS_CDP_HEADLESS", config.CDP_HEADLESS))
+                self._browser_headless_actual = resolve_headless(
+                    bool(getattr(config, "XHS_CDP_HEADLESS", config.CDP_HEADLESS)),
+                    reason="xhs CDP", logger=utils.logger)
             else:
                 utils.logger.info("[XiaoHongShuCrawler] Launching browser using standard mode")
                 # Launch a browser context.
@@ -2074,7 +2076,13 @@ class XiaoHongShuCrawler(AbstractCrawler):
             playwright = await async_playwright().start()
             self._verify_playwright = playwright
             kwargs = chromium_launch_kwargs(playwright.chromium)
-            browser = await playwright.chromium.launch(headless=False, **kwargs)
+            # 无头兜底：容器里没有 X server，`launch(headless=False)` 起不来。
+            # 这条路径是「人工过验证」用的，容器内真实交互由
+            # tools/captcha_bridge 推到 WebUI 完成（见 _human_verify_remote）。
+            browser = await playwright.chromium.launch(
+                headless=resolve_headless(
+                    False, reason="人工验证窗口", logger=utils.logger),
+                **kwargs)
             context = await browser.new_context(
                 viewport={"width": 1440, "height": 900}, user_agent=self.user_agent)
             page = await context.new_page()
@@ -2246,7 +2254,15 @@ class XiaoHongShuCrawler(AbstractCrawler):
             utils.logger.error(f"[XiaoHongShuCrawler] CDP mode launch failed, falling back to standard mode: {e}")
             # Fall back to standard mode
             chromium = playwright.chromium
-            return await self.launch_browser(chromium, playwright_proxy, user_agent, headless)
+            # 关键：回退到标准模式时必须用**标准模式的** headless（config.HEADLESS），
+            # 不能沿用 CDP 那个值 —— XHS_CDP_HEADLESS 默认 False（CDP 连的是用户
+            # 桌面上真实浏览器，本来就该有头）。沿用它等于「CDP 连不上」级联成
+            # 「有头 Chromium + 无 X server」，在容器里必然启动失败（2026-12-12）。
+            return await self.launch_browser(
+                chromium, playwright_proxy, user_agent,
+                headless=resolve_headless(
+                    config.HEADLESS, reason="CDP 回退标准模式",
+                    logger=utils.logger))
 
     async def close(self):
         """Close browser context

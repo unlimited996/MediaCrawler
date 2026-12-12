@@ -5,6 +5,53 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 修复：容器内浏览器被有头启动（Missing X server / TargetClosedError）
+
+现象：定时任务与手动抓取全部秒退，子进程退出码 1，日志尾部只有
+`TargetClosedError: BrowserType.launch_persistent_context: Target page, context
+or browser has been closed`，Chromium stderr 里是
+`Missing X server or $DISPLAY` / `The platform failed to initialize. Exiting.`。
+
+根因（三层，互相串联）：
+1. **配置层**：容器没有 X server，只要 `headless` 为假，Chromium 在 ozone/x11
+   后端初始化阶段就退出。而 `headless` 有三个来源可以把它写成假——
+   `--headless false`（任务选项 `options_json.headless=false`）、
+   `options_json.headless=null`（`bool(None)` 静默变 False）、配置页「无头模式」；
+2. **代码层**：CDP 失败回退到标准模式时，沿用 **CDP 的** headless
+   （`XHS_CDP_HEADLESS` 默认 False），把「CDP 连不上」级联成「有头 + 无 X」；
+   人工验证窗口硬编码 `headless=False`，容器里同样是死路；
+3. **运维层**：只打 `cmd[:6]`，`--headless false` 永远看不到；崩溃残留的
+   Chromium 占满 inotify 实例，后续启动随机报 `inotify_init() failed`。
+
+改动（全部做成通用能力，新平台自动继承，不再逐平台改）：
+- **新增 `tools/browser_env.py`**：唯一判定点 `resolve_headless()` ——
+  类 Unix 且无 `DISPLAY`/`WAYLAND_DISPLAY` 时强制无头并告警；本地有图形
+  时行为完全不变；`BROWSER_ALLOW_HEADED=1` 作为逃生开关（自建 xvfb 用）。
+  同时提供 `cleanup_orphan_browsers()`（清理父进程已死的 Chromium）、
+  `runtime_report()`（图形环境 / 内核 / inotify 水位 / 残留进程一行体检）。
+  纯标准库，可被 config 层安全引用。
+- **配置层收敛**：`config/base_config.py` 的 `HEADLESS` 与
+  `cmd_arg/arg.py` 的 `config.HEADLESS/CDP_HEADLESS` 都过一遍
+  `resolve_headless()` —— 7 个平台都读这两个常量，等于一次性全覆盖。
+- **共享启动点兜底**：`tools/crawler_util.launch_persistent_context_with_recovery`
+  与 `tools/cdp_browser.launch_and_connect` 再收敛一次，挡住任何硬编码
+  `headless=False` 的调用方（含 WebUI 扫码登录、CDP 自启）。
+- **修 CDP 回退**：`xhs/core.py::launch_browser_with_cdp` 回退标准模式时改用
+  `config.HEADLESS`，不再沿用 CDP 的 headless；人工验证窗口同样走
+  `resolve_headless()`（容器内真实交互由 `tools/captcha_bridge` 推到 WebUI）。
+- **新增 `tools/cmd_mask.py`**：命令行日志全量可读 + `--cookies/--token`
+  等值打码；`profile_crawler` 与 `crawler_manager` 共用（后者原先会把
+  Cookie 明文写进日志）。
+- **新增 `tools/db_admin.py`**：基于 asyncpg（镜像内已有）的库查询与数据修正，
+  `report` / `query` / `exec --yes` / `fix-headless [--apply]` 四个子命令。
+- **编排对齐**：`docker-compose.split.yml` 补 `HEADLESS`、
+  `XHS_ENABLE_CDP_MODE`、`XHS_CDP_CONNECT_EXISTING`，`docker-compose.yml`
+  补后两项 —— 与 `deploy/synology/docker-compose.yml` 三者口径统一。
+- **数据修正**：生产库 `scheduled_task#27/#31` 与 `crawl_config_item.headless`
+  已归一为 `true`（含 `crawl_config_audit` 审计记录）。
+- 测试：新增 `tests/test_browser_env.py`（9 项，含容器强制无头、本地不误伤、
+  逃生开关、命令打码）。
+
 ## [2026-12-12] 修复：取媒体代理协议不匹配（SOCKS5 被当成 HTTP / ffmpeg 不认 SOCKS）
 
 现象：容器内已确认代理可达，但转储仍整批失败。排查发现失败不在网络，而在

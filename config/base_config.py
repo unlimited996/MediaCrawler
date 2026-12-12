@@ -102,7 +102,15 @@ STATIC_PROXY_URL = ""
 # If Xiaohongshu keeps scanning the code to log in but fails, open the browser and manually pass the sliding verification code.
 # If Douyin keeps prompting failure, open the browser and see if mobile phone number verification appears after scanning the QR code to log in. If it does, manually go through it and try again.
 # 支持环境变量覆盖：容器里没有图形界面，必须 headless（Dockerfile / compose 里设 HEADLESS=true）
-HEADLESS = _env_bool("HEADLESS", False)
+#
+# 2026-12-12：这里再收敛一次 —— 环境没有图形显示（容器）时，无论环境变量/配置页/
+# 任务选项怎么写，一律无头。见 tools/browser_env.py 的 resolve_headless()。
+# 所有平台的 launch_browser 都读 config.HEADLESS，所以在这一层收敛等于全平台生效，
+# 新增平台不需要再写一遍「Linux 且无 DISPLAY 就无头」。
+from tools.browser_env import resolve_headless as _resolve_headless
+
+HEADLESS = _resolve_headless(_env_bool("HEADLESS", False),
+                             reason="env HEADLESS", quiet=True)
 
 # Whether to save login status
 SAVE_LOGIN_STATE = True

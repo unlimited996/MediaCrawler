@@ -33,6 +33,7 @@ from constant.platforms import is_t66y
 from typing_extensions import Annotated
 
 import config
+from tools.browser_env import resolve_headless
 from tools.utils import str2bool
 
 
@@ -402,8 +403,14 @@ async def parse_cmd(argv: Optional[Sequence[str]] = None):
         config.ENABLE_GET_COMMENTS = enable_comment
         config.ENABLE_GET_SUB_COMMENTS = enable_sub_comment
         config.ENABLE_GET_MEDIA = enable_media
-        config.HEADLESS = enable_headless
-        config.CDP_HEADLESS = enable_headless
+        # 无头收敛（2026-12-12）：容器里没有 X server，`--headless false` 会让
+        # Chromium 在启动阶段直接退出（Missing X server or $DISPLAY），而任务选项/
+        # 配置页里的一条脏数据就足以让**所有平台**同时失去抓取能力。
+        # 统一在这里收敛：环境有图形才允许有头，否则强制无头并告警。
+        # 放在这里而不是各平台 launch_browser，是为了新增平台自动继承。
+        config.HEADLESS = resolve_headless(enable_headless, reason="--headless")
+        config.CDP_HEADLESS = resolve_headless(
+            enable_headless, reason="--headless（CDP 自启浏览器）")
         config.SAVE_DATA_OPTION = save_data_option.value
         config.COOKIES = cookies
         config.CRAWLER_MAX_COMMENTS_COUNT_SINGLENOTES = max_comments_count_singlenotes

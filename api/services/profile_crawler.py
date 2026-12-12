@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from tools.cmd_mask import mask_command
 from tools.v2_sync import get_content_index
 
 # 项目根目录（api/services/ → 上两级）
@@ -45,6 +46,25 @@ RISK_ABORT_MARKER = "[MEDIACRAWLER_RISK_ABORT]"
 _XHS_USER_RE = re.compile(r"/user/profile/([^/?#]+)")
 _XHS_NOTE_RE = re.compile(r"/(?:explore|discovery/item)/([^/?#]+)")
 _HEX24_RE = re.compile(r"^[0-9a-f]{24}$")
+
+#: 命令行日志格式化（全量可读 + Cookie 打码）。实现下沉到 tools/cmd_mask.py：
+#: 纯标准库，抓取侧 / API 侧 / 运维脚本共用同一套口径，不重复实现。
+
+
+class _TaskLogAdapter:
+    """把 `on_log(msg, level)` 适配成 logger 风格，供 tools.browser_env 复用。"""
+
+    def __init__(self, on_log) -> None:
+        self._on_log = on_log
+
+    def info(self, message: str) -> None:
+        self._on_log(message, "info")
+
+    def warning(self, message: str) -> None:
+        self._on_log(message, "warning")
+
+    def error(self, message: str) -> None:
+        self._on_log(message, "error")
 
 
 class CrawlExecutionResult:
@@ -525,7 +545,23 @@ async def _run_once(task: Dict[str, Any], busy_wait_sec: int,
         return res
     timeout = int(task.get("timeout_sec") or 1800)
     if on_log:
-        on_log(f"启动抓取：{' '.join(cmd[:6])} ...", "info")
+        # 全量打印（cookies 打码）：以前只打 cmd[:6]，`--headless false`
+        # 这种致命参数永远看不到，排障只能猜（2026-12-12 事故）。
+        on_log(f"启动抓取：{mask_command(cmd)}", "info")
+
+    # 浏览器环境自检（F）：清理上次崩溃留下的孤儿 Chromium，检查 inotify 配额。
+    # 位置很关键 —— 在「拿到抓取通道」之后、起子进程之前：此刻本项目不可能有
+    # 正常浏览器在跑，剩下的都是崩溃残留（既吃内存，也吃满 inotify 实例，
+    # 会让下一次启动随机报 EMFILE）。所有平台共用这一处，无需逐平台改。
+    try:
+        from tools.browser_env import runtime_report
+
+        runtime_report(profile_root=str(PROJECT_ROOT / "browser_data"),
+                       logger=_TaskLogAdapter(on_log) if on_log else None,
+                       clean_orphans=True)
+    except Exception as e:  # noqa: BLE001
+        if on_log:
+            on_log(f"浏览器环境自检失败（不影响执行）：{e}", "warning")
 
     # 新一轮开始：清掉可能残留的「停止当前抓取」标记，
     # 否则上一轮点过停止、人走开了，本轮刚起来就会被误杀

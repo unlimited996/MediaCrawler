@@ -28,6 +28,7 @@ from typing import Optional, Dict, Any
 from playwright.async_api import Browser, BrowserContext, Playwright
 
 import config
+from tools.browser_env import resolve_headless
 from tools.browser_launcher import BrowserLauncher
 from tools import utils
 
@@ -131,6 +132,12 @@ class CDPBrowserManager:
         """
         if connect_existing is None:
             connect_existing = config.CDP_CONNECT_EXISTING
+        # 无头兜底（2026-12-12）：CDP 的 headless 语义是「自启的浏览器要不要有头」。
+        # 容器里没有 X server，一旦配置成有头（CDP_HEADLESS 默认 False）就会
+        # 在启动阶段直接退出；这里统一收敛，所有平台的 CDP 路径一并受益。
+        # 注意：connect_existing 时浏览器不是我们拉的，headless 不生效，收敛无副作用。
+        headless = resolve_headless(
+            headless, reason="CDP 自启浏览器", logger=utils.logger)
         self.connect_existing = bool(connect_existing)
         auto_close_flag = (config.AUTO_CLOSE_BROWSER
                            if auto_close is None else bool(auto_close))
