@@ -648,7 +648,8 @@ export interface VideoAssetRow {
   source_url: string
   object_key: string | null
   bucket: string
-  status: 'pending' | 'uploading' | 'uploaded' | 'failed'
+  /** deferred = 抓取时自动登记、等待用户在列表里勾选后启动 */
+  status: 'deferred' | 'pending' | 'uploading' | 'uploaded' | 'failed' | 'cancelled'
   mime_type: string
   /** 源片真实大小（转码前），页面展示用这个 */
   original_size_bytes: number | null
@@ -671,6 +672,10 @@ export interface VideoAssetRow {
   uploaded_at: string | null
   /** 已耗时（秒）：排队/处理中为至今，完成为总耗时 */
   elapsed_sec?: number | null
+  /** 所属帖子标题（列表页展示，点击可跳回原帖） */
+  content_title?: string
+  /** 所属帖子的前端路由 hash（如 #/t66y-cdp/123） */
+  content_jump?: string
   /** 是否正在处理（用于前端区分「处理中」与其他状态） */
   running?: boolean
 }
@@ -696,6 +701,9 @@ export const videoApi = {
     api.delete<{ success: boolean; object_deleted: boolean | null }>(`/videos/${id}`),
   run: (limit = 5) =>
     api.post<{ started: boolean }>('/videos/run', {}, { params: { limit } }),
+  /** 勾选后批量启动备份：deferred/failed/cancelled → pending 并立刻跑一批 */
+  start: (ids: number[]) =>
+    api.post<{ ok: boolean; started: number; skipped: number }>('/videos/start', { ids }),
   /** 存量视频帖补建转储：用抓取时已存的直链登记，再后台下载转码上传 */
   backfill: (storyId: number) =>
     api.post<VideoAssetRow>('/videos/backfill', { story_id: storyId }),

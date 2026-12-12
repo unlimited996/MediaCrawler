@@ -19,12 +19,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from database.models_v2 import VideoAsset
 from tools import video_store as store
@@ -65,7 +65,8 @@ class VideoCreate(BaseModel):
     run: bool = Field(default=True, description="false=只登记，等批量处理")
 
 
-def _out(row: VideoAsset) -> Dict[str, Any]:
+def _out(row: VideoAsset, content: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """序列化一条视频；`content` 带上所属帖子的标题与跳转地址（列表页用）。"""
     data = store.video_fields(row)
     data["object_url"] = (library_api(f"videos/{row.id}/stream")
                           if row.object_key else None)
@@ -86,7 +87,60 @@ def _out(row: VideoAsset) -> Dict[str, Any]:
         elapsed = None
     data["elapsed_sec"] = elapsed
     data["running"] = row.status in ("uploading",)
+    # 所属帖子：标题 + 前端路由。列表页要能「点标题跳回原帖」，
+    # 光有 content_id 用户看不出是哪条帖子（草榴是 tid，小红书是笔记 ID）。
+    info = content or {}
+    data["content_title"] = info.get("title") or ""
+    data["content_jump"] = info.get("jump") or ""
     return data
+
+
+async def _content_info(session, rows: Sequence[VideoAsset]) -> Dict[int, Dict[str, str]]:
+    """批量解析每条视频所属帖子的标题与前端跳转 hash。
+
+    分两条链路（按 platform）：
+      * t66y：content_id 是站点 tid，标题在 t66y_cdp_item，
+        跳转用**行 id**（`#/t66y-cdp/{id}`），不是 tid；
+      * 其它平台：story_id 指向 story 表，跳转 `#/data/{platform}/story/{id}`。
+    一次查询批量取，避免列表页 N+1。
+    """
+    out: Dict[int, Dict[str, str]] = {}
+    if not rows:
+        return out
+
+    t66y_ids = [str(r.content_id) for r in rows if r.platform == "t66y" and r.content_id]
+    if t66y_ids:
+        from database.models_t66y_cdp import T66yCdpItem
+
+        res = await session.execute(
+            select(T66yCdpItem.item_key, T66yCdpItem.id, T66yCdpItem.title)
+            .where(T66yCdpItem.item_key.in_(t66y_ids))
+        )
+        by_key = {k: (iid, title) for k, iid, title in res.all()}
+        for r in rows:
+            if r.platform != "t66y":
+                continue
+            hit = by_key.get(str(r.content_id))
+            if hit:
+                out[r.id] = {"title": hit[1] or "",
+                             "jump": f"#/t66y-cdp/{hit[0]}"}
+
+    story_ids = [r.story_id for r in rows if r.platform != "t66y" and r.story_id]
+    if story_ids:
+        from database.models_v2 import Story
+
+        res = await session.execute(
+            select(Story.id, Story.title).where(Story.id.in_(story_ids))
+        )
+        by_story = {sid: title for sid, title in res.all()}
+        for r in rows:
+            if r.platform == "t66y" or not r.story_id:
+                continue
+            title = by_story.get(r.story_id)
+            if title is not None:
+                out[r.id] = {"title": title or "",
+                             "jump": f"#/data/{r.platform or ''}/story/{r.story_id}"}
+    return out
 
 
 @router.post("")
@@ -162,8 +216,52 @@ async def list_videos(
         )).scalar() or 0
         if pending:
             _schedule_batch()
-        return {"items": [_out(r) for r in rows], "total": total,
+        contents = await _content_info(session, rows)
+        return {"items": [_out(r, contents.get(r.id)) for r in rows], "total": total,
                 "page": page, "page_size": page_size}
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
+class VideoStartRequest(BaseModel):
+    """按 id 批量启动备份（列表页勾选后调用）。"""
+
+    ids: List[int] = Field(default_factory=list, description="video_asset.id 列表")
+
+
+@router.post("/start")
+async def start_videos(payload: VideoStartRequest):
+    """把勾选的视频从「待备份」放行成「排队中」，并立即踢一批批处理。
+
+    为什么不是简单地改状态：抓取侧登记的草榴视频是 `deferred`（只入列表、
+    不自动下载，避免一次抓取就把带宽和桶打满）。用户在列表里勾选后，
+    这里把它们转成 `pending` 并触发批处理 —— 语义就是「我确认要备份这几条」。
+
+    只放行 deferred/failed/cancelled；已 uploaded/uploading/pending 的跳过，
+    避免把正在跑的任务重置成排队态。
+    """
+    ids = [int(i) for i in (payload.ids or []) if int(i) > 0]
+    if not ids:
+        raise HTTPException(status_code=422, detail="ids 不能为空")
+
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        res = await session.execute(
+            update(VideoAsset)
+            .where(VideoAsset.id.in_(ids),
+                   VideoAsset.status.in_(("deferred", "failed", "cancelled")))
+            .values(status="pending", retry_count=0, last_error=None,
+                    last_attempt_at=None)
+        )
+        started = int(res.rowcount or 0)
+        await session.commit()
+        if started:
+            _schedule_batch(limit=max(5, min(started, 50)))
+        return {"ok": True, "started": started,
+                "skipped": len(ids) - started}
     finally:
         await session.close()
         await engine.dispose()

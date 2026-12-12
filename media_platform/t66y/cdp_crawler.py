@@ -1595,10 +1595,11 @@ class T66yCdpCrawler:
             f"[t66y-cdp] tid={item.tid} 已落库"
             f"（{'新增' if is_new else '更新'}，累计新增 {self.stats.items_new}）"
         )
-        await self._enqueue_videos(db, str(item.tid), video_urls)
+        await self._enqueue_videos(db, str(item.tid), video_urls, source_url)
 
     async def _enqueue_videos(
         self, db, tid: str, video_urls: Optional[List[str]],
+        page_url: str = "",
     ) -> None:
         """把正文视频登记到 `video_asset`（复用小红书的 S3 转储链路）。
 
@@ -1617,17 +1618,27 @@ class T66yCdpCrawler:
         try:
             from tools.video_store import enqueue_video
 
-            vid = await enqueue_video(
-                db,
-                platform="t66y",
-                content_id=tid,
-                source_url=video_urls[0],
-                backup_urls=list(video_urls[1:]),
-            )
-            if vid:
+            # 每条视频各占一行（video_asset 唯一键含 source_url），
+            # status=deferred：只进「视频备份列表」，不自动下载 ——
+            # 抓一轮可能带出上千段视频，自动下载会瞬间打满带宽与桶容量。
+            # 由用户在列表里勾选后点「开始备份」放行为 pending。
+            vids = []
+            for url in video_urls:
+                vids.append(await enqueue_video(
+                    db,
+                    platform="t66y",
+                    content_id=tid,
+                    source_url=url,
+                    backup_urls=[],
+                    status="deferred",
+                    ext={"origin_page": page_url or "",
+                         "relink_source": "crawl"},
+                ))
+            got = [v for v in vids if v]
+            if got:
                 utils.logger.info(
-                    f"[t66y-cdp] tid={tid} 视频已登记转储"
-                    f"（{len(video_urls)} 段，asset#{vid}）"
+                    f"[t66y-cdp] tid={tid} 视频已加入备份列表"
+                    f"（{len(video_urls)} 段，待备份 {len(got)} 条）"
                 )
         except Exception as e:  # noqa: BLE001
             utils.logger.warning(
