@@ -5,6 +5,34 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 修复：全库代理协议错配（`http://` 指向 SOCKS5 端口）
+
+承接上一条：`FETCH_PROXY=http://192.168.10.38:11111` 而该端口实际是 SOCKS5，
+「直连失败 → 改走代理」这条兜底一直失效。全库排查后，同类问题共 **5 处配置
++ 3 处代码**，统一修正：
+
+配置侧（协议改为 `socks5://`）：
+- `tools/fetch_proxy.py::DEFAULT_FETCH_PROXY`（**代码默认值**：不配任何环境
+  变量时，全站取媒体都会走一个连不通的 HTTP 代理）；
+- `docker-compose.split.yml`、`deploy/synology/docker-compose.yml` 的
+  `${FETCH_PROXY:-...}` 默认值；
+- `deploy/.env.example` 的示例与注释；
+- `deploy/synology/compose.yaml` 里「协议必须写 http://」的断言（与实测不符）。
+
+代码侧（直接使用未归一化的代理，配置写错就静默失败）：
+- `media_platform/t66y/http_session.py`：`kwargs["proxy"] = self.proxy`
+- `media_platform/t66y/client.py`：`use_proxy = self.proxy`
+- `media_platform/t66y/media.py`：`fetch_bytes(proxy=self.proxy)`
+  三处统一改为经 `fetch_proxy.httpx_proxy()` 归一化，协议不对时自动换算/忽略。
+
+加固：
+- `warn_if_protocol_mismatch()` 增加**启动自愈**：http 不通而同端口 socks 通时，
+  自动把 `FETCH_PROXY` 纠正为 socks 并告警（`FETCH_PROXY_AUTOFIX=0` 可关闭）。
+  这样即使后续又有人写错协议，也不会再出现「配置看着正常、代理实际全废」。
+- 测试：`tests/test_fetch_proxy_fallback.py` 默认值断言同步为 socks5，
+  并修正 `_fetch_to_file` 测试桩签名（新增 platform 参数）。
+
+
 ## [2026-12-12] 新增：图片备份队列的域名可达性双向批处理（+ 揪出代理协议错配）
 
 需求：待备份里「本地与代理都访问不了」的图片直接移入失败列表；失败里「经代理

@@ -30,9 +30,11 @@
 #      应返回 VPN 出口 IP（如 43.133.201.74，不是 NAS 局域网 IP）
 #
 # library 侧接线（mediacrawler compose 的 library 服务加一条环境变量，然后 up -d 重建）：
-#      FETCH_PROXY: http://192.168.10.38:11111      # 通用取媒体代理（推荐）
-#      T66Y_IMAGE_FETCH_PROXY: http://192.168.10.38:11111   # 老变量，仍被兼容
-#      ⚠️ 这里的 11111 映射的是容器内 Privoxy 的 HTTP 端口，协议必须写 http://。
+#      FETCH_PROXY: socks5://192.168.10.38:11111    # 通用取媒体代理（协议随端口实际协议）
+#      T66Y_IMAGE_FETCH_PROXY: socks5://192.168.10.38:11111  # 老变量，仍被兼容
+#      ⚠️ 协议必须与 11111 实际映射的服务一致：若映射到 Privoxy(HTTP) 就写 http://，
+         若是 SOCKS5 就写 socks5://。本机实测 11111 为 SOCKS5 —— 写成 http:// 时
+         HTTP CONNECT 会被掐断，代理兜底形同虚设（2026-12-12 实测）。
 #         若代理实际是 SOCKS5，写 socks5:// 时：httpx 需要 socksio（镜像已带
 #         httpx[socks]），而 ffmpeg 的 -http_proxy 不认 SOCKS，HLS 转码要另配
 #         FETCH_PROXY_HTTP=http://<host>:<port> 指到同机的 HTTP 端口。

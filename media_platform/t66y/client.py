@@ -99,6 +99,11 @@ class T66yClient:
 
     def _client_kwargs(self, proxy: Optional[str] = None) -> Dict[str, Any]:
         use_proxy = proxy if proxy is not None else self.proxy
+        if use_proxy:
+            # 统一归一化协议：配置成 http:// 而端口是 SOCKS5 时会静默失败
+            from tools import fetch_proxy as _fp
+
+            use_proxy = _fp.httpx_proxy(use_proxy)
         kwargs: Dict[str, Any] = {
             "timeout": self.timeout,
             "follow_redirects": True,

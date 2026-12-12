@@ -5,9 +5,9 @@
 下载阶段失败时（连接被拒 / 超时 / 大包被掐断 / CDN 按出口 IP 回 403 /
 防盗链 HTML 页），改用内网通用代理再试一次。
 
-代理地址取 compose 的 ``FETCH_PROXY``，缺省即群晖上的 OpenVPN 出口
-``http://192.168.10.38:11111``；把它设成 ``off`` / 空串可关闭退路
-（只想直连的部署）。
+代理地址取 compose 的 ``FETCH_PROXY``，缺省即群晖上的出口
+``socks5://192.168.10.38:11111``（**该端口是 SOCKS5，写成 http:// 会让
+代理退路完全失效**）；把它设成 ``off`` / 空串可关闭退路（只想直连的部署）。
 
 三条硬约束：
 1. **先直连、失败才走代理**：代理是退路不是默认出口，正常抓取不增加
@@ -25,10 +25,15 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
 
 #: compose 中 FETCH_PROXY 的默认值（群晖内网通用出口）
-#: 注意这里的协议前缀不是装饰：宿主 11111 映射的是容器内 Privoxy 的 HTTP
-#: 端口，填 ``socks5://`` 会让 httpx 走 SOCKS5 握手、ffmpeg 的 -http_proxy
-#: 直接失效（两者协议不通用）。
-DEFAULT_FETCH_PROXY = "http://192.168.10.38:11111"
+#:
+#: ⚠️ 协议前缀不是装饰，写错等于没有代理（2026-12-12 实测）：
+#:    192.168.10.38:11111 实际是 **SOCKS5** 出口。写成 ``http://`` 时
+#:    HTTP CONNECT 会被直接掐断（Proxy CONNECT aborted），「直连失败 →
+#:    改走代理」这条兜底永远失败，表现为图片备份大面积 ConnectError。
+#:    默认值因此统一为 socks5（httpx 需 socksio，requirements-core 已带
+#:    httpx[socks]）；ffmpeg 只认 HTTP，走 ``ffmpeg_proxy()`` 换算到
+#:    ``FETCH_PROXY_HTTP``。
+DEFAULT_FETCH_PROXY = "socks5://192.168.10.38:11111"
 #: 单条记录的自动尝试上限（含首次；到顶即转「需人工处理」）
 MAX_ATTEMPTS = 3
 #: 每条记录保留的失败尝试明细条数上限（写进 ext.attempts）
@@ -264,6 +269,15 @@ async def warn_if_protocol_mismatch(timeout: float = 6.0) -> str:
         "说明该端口实际是 SOCKS5。请把 FETCH_PROXY 改成 %s，"
         "否则「直连失败改走代理」会一直失败（大量 ConnectError）。",
         mask_proxy(px), mask_proxy(alt), alt)
+    # 自愈：把纠正后的地址写回进程环境，下游（media_backup / video_store /
+    # t66y 各 client）都通过 proxy_url() 取值，一处修正全链路生效。
+    # 不想要这种"自动纠正"的部署可设 FETCH_PROXY_AUTOFIX=0。
+    if os.getenv("FETCH_PROXY_AUTOFIX", "1").strip().lower() not in _DISABLED:
+        os.environ["FETCH_PROXY"] = alt
+        _warn_once(
+            "proxy-protocol-autofix",
+            "[fetch-proxy] 已自动改用 %s 作为取媒体代理"
+            "（设 FETCH_PROXY_AUTOFIX=0 可关闭该自动纠正）", alt)
     return alt
 
 

@@ -237,8 +237,14 @@ class T66yHttpSession:
             "limits": httpx.Limits(max_connections=8, max_keepalive_connections=4),
             "trust_env": False,
         }
+        # 统一经 fetch_proxy 归一化：配置里写成 http:// 但端口实际是 SOCKS5 时
+        # 直接用会让 httpx 发 HTTP CONNECT 被掐断（2026-12-12 实测踩过）。
         if self.proxy:
-            kwargs["proxy"] = self.proxy
+            from tools import fetch_proxy
+
+            normalized = fetch_proxy.httpx_proxy(self.proxy)
+            if normalized:
+                kwargs["proxy"] = normalized
         self._client = make_async_client(**kwargs)
         utils.logger.info(
             f"[t66y-http] HTTP 直连会话就绪（cookie 来源：{self._cookie_source or '仅年龄门禁'}，"

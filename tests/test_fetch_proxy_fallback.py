@@ -29,11 +29,11 @@ from tools import fetch_proxy as fp  # noqa: E402
 def test_proxy_url_default_and_disable(monkeypatch):
     monkeypatch.delenv("FETCH_PROXY", raising=False)
     monkeypatch.delenv("T66Y_IMAGE_FETCH_PROXY", raising=False)
-    assert fp.proxy_url() == "http://192.168.10.38:11111"
+    assert fp.proxy_url() == "socks5://192.168.10.38:11111"
 
     # 留空 = 用默认地址（compose 里 ${FETCH_PROXY:-默认} 的语义）
     monkeypatch.setenv("FETCH_PROXY", "")
-    assert fp.proxy_url() == "http://192.168.10.38:11111"
+    assert fp.proxy_url() == "socks5://192.168.10.38:11111"
 
     monkeypatch.setenv("FETCH_PROXY", "http://10.0.0.9:8080")
     assert fp.proxy_url() == "http://10.0.0.9:8080"
@@ -344,7 +344,7 @@ def test_video_pull_source_falls_back_to_proxy(monkeypatch, tmp_path):
         async def __aexit__(self, *exc):
             return False
 
-    async def fake_fetch(client, url, dst):
+    async def fake_fetch(client, url, dst, platform=""):
         seen.append(client.proxy)
         if not client.proxy:
             raise httpx.ConnectError("refused")

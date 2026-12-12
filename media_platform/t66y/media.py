@@ -84,10 +84,13 @@ class ImageDownloader:
         except Exception as e:  # noqa: BLE001
             direct_err = str(e)[:300]
 
-        # 2) 代理兜底
-        if self.proxy:
+        # 2) 代理兜底（协议经 fetch_proxy 归一化，避免 http/socks 写错导致必然失败）
+        from tools import fetch_proxy as _fp
+
+        proxy_url = _fp.httpx_proxy(self.proxy) if self.proxy else ""
+        if proxy_url:
             try:
-                content, ctype = await self.client.fetch_bytes(url, proxy=self.proxy, max_retries=1)
+                content, ctype = await self.client.fetch_bytes(url, proxy=proxy_url, max_retries=1)
                 return self._save(url, content, ctype, target_dir, via_proxy=True)
             except Exception as e:  # noqa: BLE001
                 proxy_err = str(e)[:300]
