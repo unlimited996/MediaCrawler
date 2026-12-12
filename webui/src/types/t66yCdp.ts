@@ -104,6 +104,8 @@ export type T66yCdpBlock =
   | { type: 'text'; text: string }
   | { type: 'images'; urls: string[]; indexes: number[] }
   | { type: 'video'; url: string }
+  /** 第三方播放页（拿不到直链）：给一个可点入口，替代站点那句「以下內容被隱藏」 */
+  | { type: 'external'; url: string; host: string }
 
 /** 已删除帖子（黑名单） */export interface T66yCdpDeleted {
   item_key: string

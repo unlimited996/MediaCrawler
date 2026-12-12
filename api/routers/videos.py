@@ -70,21 +70,9 @@ def _out(row: VideoAsset, content: Optional[Dict[str, Any]] = None) -> Dict[str,
     data = store.video_fields(row)
     data["object_url"] = (library_api(f"videos/{row.id}/stream")
                           if row.object_key else None)
-    # 前端「执行记录」要用：排队/处理中显示已耗时，完成显示总耗时
-    elapsed = None
-    try:
-        from datetime import datetime, timezone
-
-        created = row.created_at
-        if created is not None:
-            if created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            end = row.uploaded_at or datetime.now(timezone.utc)
-            if end.tzinfo is None:
-                end = end.replace(tzinfo=timezone.utc)
-            elapsed = max(0.0, (end - created).total_seconds())
-    except Exception:
-        elapsed = None
+    # 「耗时」= 本次处理耗时；deferred/pending 还没开始，返回 None（界面显示 "-"）。
+    # 旧实现用 created_at → now，导致待备份项的数字随刷新一直增长。
+    elapsed = store.elapsed_seconds(row)
     data["elapsed_sec"] = elapsed
     data["running"] = row.status in ("uploading",)
     # 所属帖子：标题 + 前端路由。列表页要能「点标题跳回原帖」，

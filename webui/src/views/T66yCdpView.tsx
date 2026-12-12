@@ -324,6 +324,23 @@ function DetailPage({ id, onBack, onDeleted }: {
                   </div>
                 )
               }
+              if (b.type === 'external') {
+                // 第三方播放页：拿不到直链，给可点入口（替代站点的「以下內容被隱藏」裸文本）
+                return (
+                  <a
+                    key={i}
+                    href={b.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    title={b.url}
+                    className="mt-3 flex items-center gap-2 rounded-lg border border-black/10 bg-[#F7F7F7] px-3 py-2 text-sm text-[#333]/80 transition-colors hover:border-black/25"
+                  >
+                    <ExternalLink className="h-4 w-4 flex-shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">外部内容 · {b.host}</span>
+                    <span className="flex-shrink-0 text-xs text-[#333]/50">在外部网站打开</span>
+                  </a>
+                )
+              }
               const v = videoMap.get(b.url) || {
                 source_url: b.url, status: 'none' as const,
               }

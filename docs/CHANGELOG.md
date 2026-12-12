@@ -5,6 +5,40 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 修复：视频列表「耗时」只增不减 + 外部内容视频不显示
+
+**现象一**：视频备份列表的「耗时」一直变大，看起来像卡住。
+根因：`_out()` 用 `created_at → now` 算耗时，而 `deferred`（抓取时登记、
+等勾选）和 `pending`（排队）**根本没开始处理**，所以每刷新一次数字就涨一次。
+修正：`tools/video_store.elapsed_seconds()` —— `deferred/pending` 返回 None
+（界面显示 "-"）；其余用 `ext.started_at`（`archive_video` 开始时写入）到
+`uploaded_at/last_attempt_at` 的差值；老数据回退 `created_at`。
+
+**现象二**：正文显示「點擊這里打開新視窗 | 以下內容被隱藏:files.catbox.moe
+(我已了解這是外部網站,并同意加載)」，视频出不来。
+根因有两个：
+1. `split_blocks()` 只认 `<video>` 与 `<img>`，**iframe / onclick 里的直链
+   不会生成视频块** —— 链接其实已经抽到 `video_urls`，但正文里没有播放器，
+   只剩那句提示文案；
+2. 站点提示条（「以下內容被隱藏 / 點擊這里打開新視窗」）属于交互壳，
+   被 `strip_tags` 当正文留下了。
+修正：
+- `split_blocks()` 支持 `<iframe>`：直链 → `video` 块；第三方播放页 →
+  新增 `external` 块（前端渲染成「外部内容 · host → 在外部网站打开」）；
+- 新增 `strip_site_chrome()` / `strip_gate_text()`：整段删掉提示条，
+  并对站点偶发的**残缺锚点**（onclick 引号未闭合）做纯文本兜底；
+- 视频后缀从只认 `.mp4` 扩到 `mp4|m4v|mov|webm|m3u8|ts`
+  （catbox 有大量 `.mov`，此前整帖漏收）；
+- `extract_videos()` 按去掉 `#fragment` 归一，同一段视频不再因为
+  `#iframeload` 被算成两条。
+
+数据修正（生产库）：正文残留提示 10,712 → **0**；视频帖子 1,552 → **1,555**，
+链接 16,668 → **16,680**；队列无重复行。
+
+测试：新增 `tests/test_video_elapsed.py`（8 项）+ 解析侧 6 项
+（`.mov`、iframe 直链、第三方页、提示条清理、fragment 去重）。
+
+
 ## [2026-12-12] 新增：SOCKS5→HTTP 桥（方案 A），让 ffmpeg 能走 socks 出口
 
 背景：ffmpeg 的 HTTP 协议只实现 CONNECT，不认 SOCKS；出口是

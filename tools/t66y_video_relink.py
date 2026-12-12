@@ -69,7 +69,8 @@ from sqlalchemy import func, or_, select
 from database.models_t66y_cdp import T66yCdpItem, T66yCdpItemDeleted
 from media_platform.t66y.exception import RateLimitError
 from media_platform.t66y.parser import (
-    extract_videos, parse_thread_page, strip_tags, strip_video_fallback,
+    extract_videos, parse_thread_page, strip_gate_text, strip_tags,
+    strip_video_fallback,
 )
 
 #: 正文视频占位符（替代站点那句「您的浏览器不支持 video 标签」）
@@ -80,18 +81,32 @@ def _log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-async def _select_targets(session, *, only_missing: bool, limit: int) -> List[T66yCdpItem]:
-    """选出「正文里确实有 <video>」的帖子（可选：只要还没收过链接的）。"""
+#: 正文里出现即视为「可能含视频」的模式（catbox 有大量 .mov，只认 .mp4 会漏）
+#: 用**单条正则**而不是多个 ILIKE：6 个 OR 的 ILIKE 会把 13 万行扫 6 遍，
+#: 实测直接把连接拖到超时（statement timeout）。
+_VIDEO_HINT_RE = r"<video|\.(?:mp4|mov|m4v|webm|m3u8)"
+
+
+async def _select_targets(session, *, only_missing: bool, limit: int,
+                          ids: Optional[Sequence[int]] = None,
+                          include_gate: bool = False) -> List[T66yCdpItem]:
+    """选出「正文里确实有视频」的帖子（可选：只要还没收过链接的）。
+
+    `include_gate=True` 额外纳入「以下內容被隱藏」这类站点提示条帖子 ——
+    它们多半是第三方播放页（拿不到直链），但正文文案需要清理，供 --fix-text 用。
+    """
     deleted = select(T66yCdpItemDeleted.item_key)
+    conds = [T66yCdpItem.content_html.op("~*")(_VIDEO_HINT_RE)]
+    if include_gate:
+        conds.append(T66yCdpItem.content_html.ilike("%以下內容被隱藏%"))
     stmt = (
         select(T66yCdpItem)
-        # 两种写法都要扫：<video> 内嵌，以及 iframe/onclick 里藏的 .mp4
-        # （后者正文没有 <video> 标签，只按标签筛会整帖漏掉）。
-        .where(or_(T66yCdpItem.content_html.ilike("%<video%"),
-                   T66yCdpItem.content_html.ilike("%.mp4%")))
+        .where(or_(*conds))
         .where(T66yCdpItem.item_key.not_in(deleted))
         .order_by(T66yCdpItem.id)
     )
+    if ids:
+        stmt = stmt.where(T66yCdpItem.id.in_([int(i) for i in ids]))
     if only_missing:
         stmt = stmt.where(
             (T66yCdpItem.video_urls.is_(None))
@@ -133,7 +148,8 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
             if session is None:
                 raise RuntimeError("数据库不可用（检查 POSTGRES_DB_* / CONFIG_DB_TYPE）")
             rows = await _select_targets(
-                session, only_missing=not args.refresh, limit=args.limit)
+                session, only_missing=not args.refresh, limit=args.limit,
+                ids=args.ids, include_gate=bool(args.fix_text))
             stats["targets"] = len(rows)
             _log(f"待处理 {len(rows)} 条（仅含 <video> 的帖子"
                  f"{'，且尚未收过链接' if not args.refresh else '，全量刷新'}）")
@@ -158,8 +174,8 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
                 if args.fix_text:
                     body = row.content_html or ""
                     if body:
-                        row.content_text = strip_tags(
-                            strip_video_fallback(body, VIDEO_PLACEHOLDER))
+                        row.content_text = strip_gate_text(strip_tags(
+                            strip_video_fallback(body, VIDEO_PLACEHOLDER)))
                         row.summary = (row.content_text or "")[:200]
                         stats["updated"] += 1
                     continue
@@ -209,8 +225,8 @@ async def _run(args: argparse.Namespace) -> Dict[str, Any]:
                 # 保证与详情页渲染的分块同源（不掺入本次抓到的 HTML）。
                 body = row.content_html or ""
                 if body:
-                    row.content_text = strip_tags(
-                        strip_video_fallback(body, VIDEO_PLACEHOLDER))
+                    row.content_text = strip_gate_text(strip_tags(
+                        strip_video_fallback(body, VIDEO_PLACEHOLDER)))
                 if list(row.video_urls or []) != videos:
                     stats["updated"] += 1
                 row.video_urls = videos
@@ -298,6 +314,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         help="撞限流时整批暂停基数秒（指数增长，上限 600）")
     parser.add_argument("--max-consecutive", type=int, default=5,
                         help="连续多少条限流后熔断停止")
+    parser.add_argument("--ids", default="",
+                        help="只处理这些条目 id（逗号分隔），用于定点修数")
     parser.add_argument("--refresh", action="store_true",
                         help="连已有 video_urls 的帖子也重抓（默认只补缺失）")
     parser.add_argument("--fix-text", action="store_true",
@@ -307,6 +325,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--release", action="store_true",
                         help="把 deferred 队列放行为 pending（容器更新后执行）")
     args = parser.parse_args(argv)
+    args.ids = [int(x) for x in str(args.ids or "").replace("，", ",").split(",")
+                if x.strip().isdigit()]
 
     if args.release:
         out = asyncio.run(_release())

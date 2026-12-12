@@ -22,7 +22,7 @@ from __future__ import annotations
 import html as html_lib
 import re
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from .field import Board, PostItem, ThreadDetail, ThreadItem
 
@@ -195,8 +195,12 @@ _VIDEO_TAG_RE = re.compile(r"<video\b[^>]*>", re.I)
 #: 站点用「点击后把 iframe 的 src 换上去」的懒加载写法，正文里没有 <video>，
 #: 只按 <video> 标签找会整帖漏掉（实测 86 帖）。
 #: 只认 src / data-src —— 不认 href，避免把「下载整部片子」的超大链接收进队列。
-_MP4_ATTR_RE = re.compile(
-    r"""(?:src|data-src)\s*=\s*["']([^"']+\.mp4(?:\s*[?#][^"']*)?)["']""", re.I)
+#: 可播视频后缀。站点/图床不只用 .mp4 —— catbox 有大量 .mov，
+#: 只认 .mp4 会整帖漏掉（实测 3 帖，且这些帖子正文里再没有别的视频源）。
+_VIDEO_EXT = r"(?:mp4|m4v|mov|webm|m3u8|ts)"
+_VIDEO_ATTR_RE = re.compile(
+    r"""(?:src|data-src)\s*=\s*["']([^"']+\.%s(?:\s*[?#][^"']*)?)["']""" % _VIDEO_EXT,
+    re.I)
 _ATTR_RE = re.compile(r"([a-zA-Z_][\w-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))")
 #: 站点自己的表情/图标/占位图，不是帖子图片
 _CHROME_URL_MARKERS = (
@@ -278,16 +282,24 @@ def extract_videos(fragment: str, base_url: str = "") -> List[str]:
                or attrs.get("data-original") or "").strip()
         if raw:
             hits.append((m.start(), raw))
-    for m in _MP4_ATTR_RE.finditer(fragment):
+    for m in _VIDEO_ATTR_RE.finditer(fragment):
         hits.append((m.start(), m.group(1).strip()))
 
     urls: List[str] = []
+    seen = set()
     for _, raw in sorted(hits):
         if not raw:
             continue
         url = normalize_url(raw, base_url) if base_url else raw
-        if url and url not in urls:
-            urls.append(url)
+        if not url:
+            continue
+        # 同一段视频常同时出现在 onclick（带 #iframeload）与 iframe data-src
+        # （不带）里，按去掉 fragment 的地址归一，避免重复入队/重复转储。
+        key = url.split("#", 1)[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        urls.append(url)
     return urls
 
 
@@ -580,6 +592,14 @@ def parse_recommend_count(fragment: str) -> int:
     return 0
 
 
+def _clean_body_text(content_html: str) -> str:
+    """正文 HTML → 纯文本；只有分隔符（提示条删完剩的 "|"）时返回空串。"""
+    text = strip_gate_text(strip_tags(strip_video_fallback(content_html)))
+    if not text.strip("|·-—,，、;；:： \t\n"):
+        return ""
+    return text
+
+
 def _parse_post_block(pid: str, block: str, base_url: str) -> Optional[PostItem]:
     """解析单个楼层块。"""
     content_m = _CONTENT_RE.search(block)
@@ -615,7 +635,7 @@ def _parse_post_block(pid: str, block: str, base_url: str) -> Optional[PostItem]
         author=author,
         # 纯文本里去掉 <video> 整段：站点在标签内写的兜底文案
         # 「您的浏览器不支持 video 标签」不是正文，留着会出现在详情页。
-        content_text=strip_tags(strip_video_fallback(content_html)),
+        content_text=_clean_body_text(content_html),
         content_html=content_html.strip(),
         like_count=like_count,
         publish_ts=publish_ts,
@@ -788,9 +808,36 @@ def is_forbidden(html: str) -> bool:
 # ---------------------------------------------------------------------------
 
 #: 正文里需要单独成块的媒体标签（视频在前，避免 <video> 被 <img> 规则漏掉）
-_MEDIA_TOKEN_RE = re.compile(r"<video\b[^>]*>|<img\b[^>]*>", re.I)
+_MEDIA_TOKEN_RE = re.compile(r"<video\b[^>]*>|<iframe\b[^>]*>|<img\b[^>]*>", re.I)
+#: iframe 的 src 常是 about:blank（懒加载占位），真实地址在 data-src
+_VIDEO_URL_RE = re.compile(r"\.%s(?:\s*[?#]|$)" % _VIDEO_EXT, re.I)
 #: `<video ...>兜底文案</video>` 整段（抽纯文本时要整段丢掉）
 _VIDEO_BLOCK_RE = re.compile(r"<video\b[^>]*>.*?</video\s*>", re.I | re.S)
+
+#: 站点自带的「外部内容需同意加载」提示条（锚点内含关键字即整段丢弃）。
+#: 它只是"点一下把 iframe 的 src 换上去"的交互壳，既不是正文，也不该出现在
+#: 详情页；真正的媒体由 iframe / onclick 里的直链单独解析成块。
+_SITE_CHROME_ANCHOR_RE = re.compile(
+    r"<a\b[^>]*>(?:(?!</a>)[\s\S])*?(?:以下內容被隱藏|點擊這里打開新視窗)"
+    r"(?:(?!</a>)[\s\S])*?</a>", re.I)
+
+
+#: 站点偶尔吐出**残缺的**锚点（onclick 引号没闭合，`>` 在属性中间就结束了），
+#: 上面的整段锚点正则匹配不到，只能再按纯文本兜一刀。范围卡死到 120 字并要求
+#: 结尾的「同意加載)」，避免误伤正文。
+_GATE_TEXT_RE = re.compile(
+    r"(?:以下內容被隱藏|點擊這里打開新視窗)\s*[:：]?\s*"
+    r"\(?[^()（）]{0,120}?同意加載[^()（）]{0,20}?[)）]", re.I)
+
+
+def strip_site_chrome(fragment: str) -> str:
+    """去掉「以下內容被隱藏 / 點擊這里打開新視窗」这类站点提示条。"""
+    return _SITE_CHROME_ANCHOR_RE.sub("", fragment or "")
+
+
+def strip_gate_text(text: str) -> str:
+    """纯文本层面的兜底：清掉残缺锚点残留的提示语。"""
+    return _GATE_TEXT_RE.sub("", text or "")
 
 
 def strip_video_fallback(fragment: str, placeholder: str = "") -> str:
@@ -803,11 +850,11 @@ def strip_video_fallback(fragment: str, placeholder: str = "") -> str:
     `placeholder` 非空时用它顶替视频位置（如 `[视频]`），
     让纯文本视图仍能看出「这里原本有一段视频」。
     """
-    return _VIDEO_BLOCK_RE.sub(placeholder or "\n", fragment or "")
+    return _VIDEO_BLOCK_RE.sub(placeholder or "\n", strip_site_chrome(fragment))
 
 
 def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
-    """把正文 HTML 切成有序块：`text` / `images` / `video`。
+    """把正文 HTML 切成有序块：`text` / `images` / `video` / `external`。
 
     为什么在后端切：详情页要「视频在原位置显示」，而前端直接渲染站点
     HTML 既有 XSS 风险、又会把整段样式带进来。后端切块后前端只渲染
@@ -815,17 +862,24 @@ def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
 
     * 连续多张图片合并成一个 `images` 块（前端按网格渲染，与小红书一致）；
     * `images` 块里的 `indexes` 是该图在**全文图片顺序**里的下标，
-      前端用它打开大图弹窗时能定位到正确的那一张（与 image_urls 对齐）。
+      前端用它打开大图弹窗时能定位到正确的那一张（与 image_urls 对齐）；
+    * `external` 块：iframe 指向**第三方播放页**（拿不到直链）时给出可点链接，
+      替代站点那句「以下內容被隱藏:xxx（同意加載）」的裸文本。
     """
     blocks: List[Dict[str, Any]] = []
     seen_images: Dict[str, int] = {}
     image_seq = 0
     cursor = 0
-    fragment = fragment or ""
+    # 先去掉「以下內容被隱藏 / 點擊這里打開新視窗」提示条：它们是交互壳，
+    # 真正的媒体由后面的 iframe / onclick 解析成块。
+    fragment = strip_site_chrome(fragment or "")
 
     def _flush_text(raw: str) -> None:
-        text = strip_tags(strip_video_fallback(raw)).strip()
+        text = strip_gate_text(strip_tags(strip_video_fallback(raw))).strip()
         if not text:
+            return
+        # 提示条被删掉后会剩下 "|" / "·" 这类分隔符，单独成段没有意义
+        if not text.strip("|·-—,，、;；:： \t\n"):
             return
         if blocks and blocks[-1]["type"] == "text":
             blocks[-1]["text"] += "\n" + text
@@ -852,6 +906,22 @@ def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
                 end = fragment.find(">", close)
                 cursor = end + 1 if end != -1 else close + 7
             continue
+        if tag[:7].lower() == "<iframe":
+            # 懒加载写法：src 是 about:blank，真实地址在 data-src
+            raw = (attrs.get("data-src") or attrs.get("src") or "").strip()
+            if not raw or raw.lower().startswith("about:"):
+                continue
+            url = normalize_url(raw, base_url) if base_url else raw
+            if not url:
+                continue
+            if _VIDEO_URL_RE.search(url):
+                blocks.append({"type": "video", "url": url})
+            else:
+                # 第三方播放页：拿不到直链，给个可点入口，别把裸文本丢给用户
+                host = urlsplit(url).hostname or url
+                blocks.append({"type": "external", "url": url, "host": host})
+            continue
+
         raw = (attrs.get("ess-data") or attrs.get("src")
                or attrs.get("data-src") or "").strip()
         if not raw or any(k in raw.lower() for k in _CHROME_URL_MARKERS):

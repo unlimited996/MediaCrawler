@@ -7,7 +7,7 @@
 「您的浏览器不支持 video 标签」。
 """
 from media_platform.t66y.parser import (
-    extract_videos, split_blocks, strip_video_fallback,
+    _clean_body_text, extract_videos, split_blocks, strip_video_fallback,
 )
 
 SAMPLE = (
@@ -66,3 +66,61 @@ def test_split_blocks_dedupes_images_but_keeps_index_order():
 def test_split_blocks_handles_plain_text():
     blocks = split_blocks("只有文字，没有媒体")
     assert blocks == [{"type": "text", "text": "只有文字，没有媒体"}]
+
+
+# ---------------------------------------------------------------------------
+# iframe / onclick 里的视频 + 站点「隐藏内容」提示条
+# ---------------------------------------------------------------------------
+
+GATE_DIRECT = (
+    "<a href='https://2023.redircdn.com/?x' target='_blank'>點擊這里打開新視窗</a> | "
+    "<a style=\"cursor:pointer\" "
+    "onclick=\"getElementById('iframe1').src='https://files.catbox.moe/3ya7qe.mp4#iframeload'\">"
+    "以下內容被隱藏:files.catbox.moe (我已了解這是外部網站,并<font color=red>同意加載</font>)</a>"
+    "<br><iframe src='about:blank' id=iframe1 data-src='https://files.catbox.moe/3ya7qe.mp4'></iframe>"
+)
+
+GATE_THIRD_PARTY = (
+    "<a href='https://2023.redircdn.com/?x' target='_blank'>點擊這里打開新視窗</a> | "
+    "<a style=\"cursor:pointer\" "
+    "onclick=\"$('#iframe1').attr('src', $('#iframe1').attr('data-src') + '#iframeload')\">"
+    "以下內容被隱藏:she1919.com (我已了解這是外部網站,并<font color=red>同意加載</font>)</a>"
+    "<br><iframe src='about:blank' id=iframe1 data-src='https://she1919.com/video/abc.html'></iframe>"
+)
+
+
+def test_extract_videos_accepts_mov_and_other_exts():
+    """catbox 大量 .mov —— 只认 .mp4 会整帖漏掉。"""
+    html = "<iframe data-src='https://files.catbox.moe/x.mov'></iframe>"
+    assert extract_videos(html) == ["https://files.catbox.moe/x.mov"]
+    for ext in ("m4v", "webm", "m3u8"):
+        assert extract_videos(f"<video src='https://a.com/v.{ext}'></video>")
+
+
+def test_extract_videos_dedupes_iframeload_fragment():
+    """同一段视频在 onclick 带 #iframeload、在 data-src 不带，不能算两条。"""
+    urls = extract_videos(GATE_DIRECT)
+    assert urls == ["https://files.catbox.moe/3ya7qe.mp4#iframeload"]
+
+
+def test_split_blocks_emits_video_for_direct_iframe_source():
+    blocks = split_blocks(GATE_DIRECT)
+    assert [b["type"] for b in blocks] == ["video"]
+    assert blocks[0]["url"] == "https://files.catbox.moe/3ya7qe.mp4"
+
+
+def test_split_blocks_emits_external_for_third_party_page():
+    """第三方播放页拿不到直链 → 给可点入口，而不是把裸提示文本丢给用户。"""
+    blocks = split_blocks(GATE_THIRD_PARTY)
+    assert [b["type"] for b in blocks] == ["external"]
+    assert blocks[0]["host"] == "she1919.com"
+    assert blocks[0]["url"].endswith("/video/abc.html")
+
+
+def test_site_chrome_text_is_gone():
+    """提示条与残留分隔符都不应进入正文（_clean_body_text 是详情页的实际入口）。"""
+    raw = strip_video_fallback(GATE_THIRD_PARTY)
+    assert "以下內容被隱藏" not in raw
+    assert "點擊這里打開新視窗" not in raw
+    # 去掉标签后只剩分隔符 → 视为空正文
+    assert _clean_body_text(GATE_THIRD_PARTY) == ""

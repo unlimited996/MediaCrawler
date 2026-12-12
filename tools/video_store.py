@@ -426,6 +426,11 @@ async def archive_video(session, row: VideoAsset, settings,
             return {"ok": True, "skipped": True, "id": row.id}
 
     row.status = "uploading"
+    # 记录"真正开始处理"的时间：列表页的「耗时」要用它算，
+    # 不能用 created_at —— deferred 可能排了几小时，那个数只会越刷越大。
+    _ext = dict(row.ext or {})
+    _ext["started_at"] = _now().isoformat()
+    row.ext = _ext
     await session.commit()
     log_event(row.id, f"开始转储：{row.source_url[:80]}")
     _check_cancel(row.id)
@@ -959,6 +964,43 @@ async def purge_video(session, video_id: int) -> Dict[str, Any]:
     await session.commit()
     return {"success": True, "id": video_id, "object_deleted": deleted,
             "warning": error or None}
+
+
+def elapsed_seconds(row: VideoAsset) -> Optional[float]:
+    """这条转储「本次处理」耗时（秒）；未开始返回 None。
+
+    为什么不用 created_at → now：
+      * `deferred`（抓取时登记、等用户勾选）和 `pending`（排队）**还没开始**，
+        用 created_at 算出来的数每刷新一次就涨一次，看起来像"卡住了"；
+      * 真正开始处理的时刻写在 `ext.started_at`（archive_video 里写入），
+        老数据没有这个字段时回退 created_at。
+    """
+    status = str(row.status or "")
+    if status in ("deferred", "pending"):
+        return None
+
+    def _aware(dt):
+        if dt is None:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    ext = row.ext if isinstance(row.ext, dict) else {}
+    started = None
+    raw_started = ext.get("started_at")
+    if isinstance(raw_started, str) and raw_started:
+        try:
+            started = _aware(datetime.fromisoformat(raw_started))
+        except ValueError:
+            started = None
+    started = started or _aware(row.created_at)
+    if started is None:
+        return None
+
+    if status == "uploading":
+        end = _now()
+    else:
+        end = _aware(row.uploaded_at) or _aware(row.last_attempt_at) or _now()
+    return max(0.0, (end - started).total_seconds())
 
 
 def video_fields(row: VideoAsset) -> Dict[str, Any]:
