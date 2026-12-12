@@ -751,8 +751,10 @@ class T66yCdpStore:
         try:
             from .parser import split_blocks
 
+            raw = row.raw_json if isinstance(row.raw_json, dict) else {}
             data["content_blocks"] = split_blocks(
-                row.content_html or "", row.source_url or "")
+                row.content_html or "", row.source_url or "",
+                drop_videos=raw.get("video_dead") or [])
         except Exception:  # noqa: BLE001
             data["content_blocks"] = []
         return data

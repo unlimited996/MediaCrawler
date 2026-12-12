@@ -124,3 +124,24 @@ def test_site_chrome_text_is_gone():
     assert "點擊這里打開新視窗" not in raw
     # 去掉标签后只剩分隔符 → 视为空正文
     assert _clean_body_text(GATE_THIRD_PARTY) == ""
+
+
+def test_split_blocks_drops_dead_video_blocks():
+    """已判定不可访问的视频块不再输出（列表删了、帖子里也不能还留着）。"""
+    html = ("说明<video src='https://a.com/dead.mp4'>x</video>"
+            "<iframe data-src='https://b.com/alive.mp4'></iframe>")
+    blocks = split_blocks(html, drop_videos=["https://a.com/dead.mp4"])
+    assert [b["type"] for b in blocks] == ["text", "video"]
+    assert blocks[1]["url"] == "https://b.com/alive.mp4"
+
+
+def test_split_blocks_drop_matches_fragment_stripped_url():
+    """video_dead 里存的是去 fragment 的地址，仍要能命中带 #iframeload 的块。"""
+    blocks = split_blocks(GATE_DIRECT, drop_videos=["https://files.catbox.moe/3ya7qe.mp4"])
+    assert blocks == []
+
+
+def test_split_blocks_drop_does_not_touch_external():
+    blocks = split_blocks(GATE_THIRD_PARTY,
+                          drop_videos=["https://she1919.com/video/abc.html"])
+    assert [b["type"] for b in blocks] == ["external"]

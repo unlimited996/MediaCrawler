@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 from .field import Board, PostItem, ThreadDetail, ThreadItem
@@ -853,7 +853,13 @@ def strip_video_fallback(fragment: str, placeholder: str = "") -> str:
     return _VIDEO_BLOCK_RE.sub(placeholder or "\n", strip_site_chrome(fragment))
 
 
-def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
+def video_key(url: str) -> str:
+    """视频地址归一键：去掉 `#fragment`（`#iframeload` 是站点客户端标记）。"""
+    return (url or "").split("#", 1)[0]
+
+
+def split_blocks(fragment: str, base_url: str = "",
+                 drop_videos: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """把正文 HTML 切成有序块：`text` / `images` / `video` / `external`。
 
     为什么在后端切：详情页要「视频在原位置显示」，而前端直接渲染站点
@@ -865,7 +871,11 @@ def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
       前端用它打开大图弹窗时能定位到正确的那一张（与 image_urls 对齐）；
     * `external` 块：iframe 指向**第三方播放页**（拿不到直链）时给出可点链接，
       替代站点那句「以下內容被隱藏:xxx（同意加載）」的裸文本。
+
+    `drop_videos`：已判定不可访问的视频地址集合（`raw_json.video_dead`）。
+    命中的视频块直接不输出 —— 这样"备份列表里删掉"和"帖子里还显示"不会打架。
     """
+    drop = {video_key(u) for u in (drop_videos or []) if u}
     blocks: List[Dict[str, Any]] = []
     seen_images: Dict[str, int] = {}
     image_seq = 0
@@ -895,10 +905,9 @@ def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
             raw = (attrs.get("src") or attrs.get("data-src")
                    or attrs.get("data-original") or "").strip()
             if raw:
-                blocks.append({
-                    "type": "video",
-                    "url": normalize_url(raw, base_url) if base_url else raw,
-                })
+                url = normalize_url(raw, base_url) if base_url else raw
+                if video_key(url) not in drop:
+                    blocks.append({"type": "video", "url": url})
             # 跳过整个 <video>…</video>：标签内的「您的浏览器不支持 video 标签」
             # 是兜底文案，若只跳过开标签，它会作为后续文本被 flush 出来。
             close = fragment.lower().find("</video", m.end())
@@ -915,7 +924,8 @@ def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
             if not url:
                 continue
             if _VIDEO_URL_RE.search(url):
-                blocks.append({"type": "video", "url": url})
+                if video_key(url) not in drop:
+                    blocks.append({"type": "video", "url": url})
             else:
                 # 第三方播放页：拿不到直链，给个可点入口，别把裸文本丢给用户
                 host = urlsplit(url).hostname or url
