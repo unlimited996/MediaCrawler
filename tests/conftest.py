@@ -96,3 +96,15 @@ def sample_xhs_creator():
         "interaction": 50000,
         "tag_list": '{"profession": "Designer", "interest": "Photography"}'
     }
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_policy(monkeypatch):
+    """测试默认关闭「地址池」特性。
+
+    地址池是进程级缓存 + 可选落库，跨用例会互相污染（前一个用例把某个域名
+    记成 proxy，后一个用例的候选序列就变了）。这里默认关掉，让既有用例保持
+    「先直连、失败再代理」的老语义；`tests/test_host_policy.py` 会自己打开。
+    """
+    monkeypatch.setenv("HOST_POLICY_ENABLED", "0")
+    yield

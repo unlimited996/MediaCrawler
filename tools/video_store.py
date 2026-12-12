@@ -354,8 +354,18 @@ async def _pull_source(url: str, src: Path, out: Path, row_id: int,
     from media_downloader.ffmpeg import normalize_video, probe_video
     from tools import fetch_proxy
 
+    from tools import host_policy
+
+    # 地址池：只能走代理的域名直接走代理（跳过本地 6s 超时）；
+    # 已判 dead 的域名直接失败，不再白等一次下载。
+    candidates = await host_policy.candidates_for(
+        url, proxy=fetch_proxy.proxy_url())
+    if not candidates:
+        raise RuntimeError(
+            f"域名 {host_policy.host_of(url)} 已被判定不可达（host_policy=dead），跳过")
+
     last_exc: Optional[BaseException] = None
-    for proxy in fetch_proxy.candidates():
+    for proxy in candidates:
         use_proxy = bool(proxy)
         kwargs: Dict[str, Any] = {"trust_env": False,
                                   **_fetch_proxy_timeout(proxy)}
@@ -368,6 +378,7 @@ async def _pull_source(url: str, src: Path, out: Path, row_id: int,
                     info = await _transcode_hls_url(url, src, proxy=proxy)
                     shutil.move(str(src), str(out))
                     info["via_proxy"] = use_proxy
+                    await host_policy.record_success(url, via_proxy=use_proxy)
                     return info
                 log_event(row_id, "下载中…" if not use_proxy
                           else f"下载中（经代理 {fetch_proxy.mask_proxy(proxy)}）…")
@@ -391,6 +402,7 @@ async def _pull_source(url: str, src: Path, out: Path, row_id: int,
                 info["via_proxy"] = use_proxy
                 if final_out != out:
                     shutil.move(str(final_out), str(out))
+                await host_policy.record_success(url, via_proxy=use_proxy)
                 return info
         except VideoCancelled:
             raise
@@ -406,7 +418,30 @@ async def _pull_source(url: str, src: Path, out: Path, row_id: int,
                 log_event(row_id, f"直连失败（{type(e).__name__}），改用代理重试")
                 continue
             raise
+    await host_policy.record_failure(
+        url, error=f"{type(last_exc).__name__}: {str(last_exc)[:200]}")
     raise last_exc or RuntimeError("取回失败")  # pragma: no cover
+
+
+def _reusable_stage(row) -> Optional[Path]:
+    """上次下载/转码留下的产物是否还能直接复用（只重试上传，不重下）。"""
+    ext = row.ext if isinstance(row.ext, dict) else {}
+    raw = ext.get("staged_path")
+    if not raw:
+        return None
+    path = Path(str(raw))
+    try:
+        if path.is_file() and path.stat().st_size > 1024:
+            return path
+    except OSError:
+        return None
+    return None
+
+
+def _stage_dir(row_id: int) -> Path:
+    """下载产物的暂存目录（跨重试复用；放在挂载卷里，容器重启也不丢）。"""
+    base = Path(os.getenv("VIDEO_STAGE_DIR", "") or (Path("data") / "video_stage"))
+    return base / str(int(row_id))
 
 
 def _fetch_proxy_timeout(proxy: str) -> Dict[str, Any]:
@@ -435,12 +470,26 @@ async def archive_video(session, row: VideoAsset, settings,
     log_event(row.id, f"开始转储：{row.source_url[:80]}")
     _check_cancel(row.id)
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="mc_video_"))
+    # 暂存目录：**不随失败删除**。下载 45MB 要 8 分钟，一次上传超时就把产物丢掉、
+    # 下次从零重下（实测同一视频重下 3 次）——这是最贵的浪费。
+    # 放到 data/video_stage/<id>（挂载卷内），失败后下次直接复用产物，只重试上传。
+    tmp_dir = _stage_dir(row.id)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    reused = False
     try:
         urls = [row.source_url, *(row.backup_urls or [])]
         last_error = ""
         via_proxy = False
-        for url in [u for u in urls if u]:
+        # 上次已下载/转码完成、只是上传失败的产物：直接复用，跳过下载与转码
+        staged = _reusable_stage(row)
+        if staged is not None:
+            out = staged
+            reused = True
+            log_event(row.id, f"复用上次已下载的产物（{out.stat().st_size} 字节），"
+                              f"跳过下载与转码，直接重试上传")
+            utils.logger.info(
+                "[video_store] #%s 复用暂存产物 %s，跳过重新下载", row.id, out)
+        for url in ([] if reused else [u for u in urls if u]):
             src = tmp_dir / "source.bin"
             out = tmp_dir / "normalized.mp4"
             try:
@@ -453,6 +502,11 @@ async def archive_video(session, row: VideoAsset, settings,
 
                 if not out.exists() or out.stat().st_size < 1024:
                     raise RuntimeError("转储产物为空")
+                # 先落盘记录：后续上传失败/超时，下次可直接复用，不必重下
+                _ext = dict(row.ext or {})
+                _ext["staged_path"] = str(out)
+                row.ext = _ext
+                await session.commit()
                 with open(out, "rb") as fh:
                     head = fh.read(64)
                 if b"ftyp" not in head:
@@ -476,26 +530,42 @@ async def archive_video(session, row: VideoAsset, settings,
                     f"内网 {upload_settings.endpoint}" if using_internal
                     else f"{upload_settings.endpoint}（未配置内网或与公网相同）"))
                 upload_t0 = time.monotonic()
-                try:
-                    await upload_file(upload_settings, str(out), key, "video/mp4")
-                except Exception as e:
-                    if using_internal and _is_connection_error(e):
+                # 上传阶段自带 3 次重试：产物已暂存，重试**只重传不重下**。
+                # 之前一次上传抖动就让整条任务失败，下次从零下载 45MB（实测重下 3 次）。
+                for up_attempt in range(3):
+                    try:
+                        try:
+                            await upload_file(upload_settings, str(out), key, "video/mp4")
+                        except Exception as e:
+                            if using_internal and _is_connection_error(e):
+                                utils.logger.warning(
+                                    "[video_store] 内网上传失败，回退公网 endpoint：%s", e)
+                                log_event(row.id, "内网不可用（"
+                                          f"{type(e).__name__}），已回退公网，"
+                                          f"耗时 {time.monotonic() - upload_t0:.1f}s")
+                                upload_settings = settings
+                                upload_t0 = time.monotonic()
+                                await upload_file(settings, str(out), key, "video/mp4")
+                            else:
+                                raise
+                        obj = await head_object(upload_settings, key)
+                        if obj is None:
+                            raise RuntimeError("上传后 head_object 查无此对象")
+                        break
+                    except Exception as e:
+                        if up_attempt >= 2:
+                            raise
+                        delay = 5 * (2 ** up_attempt)
+                        log_event(row.id,
+                                  f"上传失败（{type(e).__name__}），{delay}s 后重试 "
+                                  f"{up_attempt + 1}/3（产物已暂存，不会重新下载）")
                         utils.logger.warning(
-                            "[video_store] 内网上传失败，回退公网 endpoint：%s", e)
-                        log_event(row.id, "内网不可用（"
-                                  f"{type(e).__name__}），已回退公网，"
-                                  f"耗时 {time.monotonic() - upload_t0:.1f}s")
-                        upload_settings = settings
-                        upload_t0 = time.monotonic()
-                        await upload_file(settings, str(out), key, "video/mp4")
-                    else:
-                        raise
+                            "[video_store] #%s 上传失败，%ss 后重试：%s",
+                            row.id, delay, str(e)[:150])
+                        await asyncio.sleep(delay)
                 log_event(row.id, f"上传完成，耗时 {time.monotonic() - upload_t0:.1f}s"
                                   + ("（公网）" if upload_settings.endpoint == settings.endpoint
                                      else "（内网）"))
-                obj = await head_object(upload_settings, key)
-                if obj is None:
-                    raise RuntimeError("上传后 head_object 查无此对象")
                 if obj.get("ContentLength") is not None:
                     stored_size = int(obj["ContentLength"])
 
@@ -520,8 +590,10 @@ async def archive_video(session, row: VideoAsset, settings,
                     ext["last_fetch_via_proxy"] = True
                 else:
                     ext.pop("last_fetch_via_proxy", None)
+                ext.pop("staged_path", None)
                 row.ext = clear_attempts(ext)
                 await session.commit()
+                shutil.rmtree(tmp_dir, ignore_errors=True)
                 utils.logger.info(
                     f"[video_store] 已转储 {row.content_id} → {settings.bucket}/{key} "
                     f"原始 {original_size}B / 存储 {stored_size}B")
@@ -536,7 +608,9 @@ async def archive_video(session, row: VideoAsset, settings,
                 last_error = f"{type(e).__name__}: {e}"
                 utils.logger.warning(
                     f"[video_store] 候选地址失败 {row.content_id}: {last_error}")
-                for p in (src, out):
+                # 复用的产物**不能删**（上传失败重试还要用它）；
+                # 只有本次真下载出来的半成品才清掉。
+                for p in ([src] if reused else [src, out]):
                     if p.exists():
                         p.unlink(missing_ok=True)
                 continue
@@ -569,9 +643,16 @@ async def archive_video(session, row: VideoAsset, settings,
                               f"{row.last_error[:200]}")
         row.ext = ext
         await session.commit()
+        # 重试到顶才清暂存；还有重试机会就留着，下次只重传不重下
+        if row.retry_count >= max_retries:
+            ext.pop("staged_path", None)
+            row.ext = ext
+            await session.commit()
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         return {"ok": False, "id": row.id, "error": row.last_error}
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        # 取消/异常退出时不删暂存（下次还要复用）；成功路径自己清理
+        pass
 
 
 def _sha256_file(path: Path) -> str:
@@ -658,7 +739,7 @@ async def backfill_story(session, story_id: int) -> Dict[str, Any]:
 
 
 _STALE_UPLOAD_MIN = int(os.getenv("VIDEO_STALE_UPLOAD_MIN", "15"))
-_ARCHIVE_TIMEOUT = float(os.getenv("VIDEO_ARCHIVE_TIMEOUT", "600"))
+_ARCHIVE_TIMEOUT = float(os.getenv("VIDEO_ARCHIVE_TIMEOUT", "1800"))
 _BATCH_CONCURRENCY = int(os.getenv("VIDEO_BATCH_CONCURRENCY", "2"))
 
 

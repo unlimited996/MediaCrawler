@@ -450,7 +450,15 @@ async def _fetch_remote(url: str, platform: str,
 
     headers = {"User-Agent": _fetch_proxy.UA,
                "Referer": _fetch_proxy.referer_for(platform)}
-    candidates = _fetch_proxy.candidates()
+    # 地址池：只能走代理的域名**直接走代理**，不再为每条图片等一次本地超时。
+    from tools import host_policy
+
+    candidates = await host_policy.candidates_for(
+        url, proxy=_fetch_proxy.proxy_url())
+    if not candidates:
+        raise _fetch_proxy.FetchError(
+            f"域名 {host_policy.host_of(url)} 已被判定不可达（host_policy=dead），跳过",
+            kind="host_dead", url=url)
     last_exc: Optional[BaseException] = None
 
     for idx, proxy in enumerate(candidates):
@@ -478,6 +486,7 @@ async def _fetch_remote(url: str, platform: str,
             if meta is not None:
                 meta["via_proxy"] = bool(proxy)
                 meta["proxy"] = proxy
+            await host_policy.record_success(url, via_proxy=bool(proxy))
             return resp.content
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
@@ -487,6 +496,8 @@ async def _fetch_remote(url: str, platform: str,
                 "[s3-backup] %s 直连失败(%s: %s)，改用代理 %s 重试：%s",
                 platform or "unknown", type(exc).__name__, str(exc)[:120],
                 _fetch_proxy.mask_proxy(candidates[-1]), url)
+    await host_policy.record_failure(
+        url, error=f"{type(last_exc).__name__}: {str(last_exc)[:200]}")
     raise last_exc or RuntimeError("取回失败")  # pragma: no cover
 
 
