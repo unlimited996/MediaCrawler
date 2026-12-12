@@ -221,6 +221,52 @@ def proxy_url() -> str:
     return httpx_proxy(val or DEFAULT_FETCH_PROXY)
 
 
+async def warn_if_protocol_mismatch(timeout: float = 6.0) -> str:
+    """启动自检：配置成 http:// 但端口其实是 SOCKS5 时给出明确告警。
+
+    背景（2026-12-12 实测）：`FETCH_PROXY=http://192.168.10.38:11111`，而该
+    端口实际是 **SOCKS5**。HTTP CONNECT 会被直接掐断（`Proxy CONNECT aborted`），
+    于是「直连失败 → 改走代理」这一步永远失败 —— 表现为图片备份 42% 的
+    `ConnectError`，而配置看起来完全正常，极难排查。
+
+    这里只在启动时探测一次：http 不通、同端口 socks5h 通 → 打一条明确告警。
+    不改任何运行行为（协议该由配置决定），只把"沉默的错配"变成可见的提示。
+
+    返回可用的替代地址；配置本身没问题、或两个协议都不通时返回空串。
+    """
+    px = proxy_url()
+    if not px or not px.lower().startswith(("http://", "https://")):
+        return ""
+    hostport = px.split("://", 1)[1]
+    alt = f"socks5h://{hostport}"
+    check = os.getenv("FETCH_PROXY_CHECK_URL", "https://23img.com/")
+
+    async def _head(proxy: str) -> bool:
+        # 注意：httpx 0.28 的 proxy 只能给到 AsyncClient，不能给请求方法
+        try:
+            import httpx
+
+            async with httpx.AsyncClient(trust_env=False, timeout=timeout,
+                                         follow_redirects=True,
+                                         proxy=proxy) as c:
+                await c.head(check)
+                return True
+        except Exception:
+            return False
+
+    if await _head(px):
+        return ""          # 配置的 http 代理可用，无需干预
+    if not await _head(alt):
+        return ""          # 两种协议都不通：可能是代理本身挂了，不臆测
+    _warn_once(
+        "proxy-protocol-mismatch",
+        "[fetch-proxy] 配置的 %s 不是可用的 HTTP 代理，但同端口的 %s 可用 —— "
+        "说明该端口实际是 SOCKS5。请把 FETCH_PROXY 改成 %s，"
+        "否则「直连失败改走代理」会一直失败（大量 ConnectError）。",
+        mask_proxy(px), mask_proxy(alt), alt)
+    return alt
+
+
 def proxy_timeout_kwargs(proxy: str) -> Dict[str, Any]:
     """httpx 超时参数：走代理时连接超时收紧，代理不可用要立刻失败。
 

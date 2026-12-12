@@ -210,6 +210,13 @@ def start_s3_backup() -> None:
                                         retry_orphaned_purges, run_backup_batch)
 
         async def _bg():
+            # 代理协议自检：配成 http:// 而端口其实是 SOCKS5 时给一次明确告警
+            try:
+                from tools import fetch_proxy as _fp
+
+                await _fp.warn_if_protocol_mismatch()
+            except Exception:
+                pass
             try:
                 from config.db_config import resolve_config_db_type
                 from database.db_session import get_async_engine
