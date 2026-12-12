@@ -27,7 +27,11 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 import config
-from tools.crawler_util import chromium_launch_kwargs, system_playwright_proxy
+from tools.crawler_util import (
+    chromium_launch_kwargs,
+    launch_persistent_context_with_recovery,
+    system_playwright_proxy,
+)
 
 router = APIRouter(prefix="/crawler/login-session", tags=["login-session"])
 
@@ -134,7 +138,8 @@ class _LoginSession:
                     a for a in STEALTH_ARGS if a not in kwargs["args"]]
                 profile = _profile_dir()
                 profile.mkdir(parents=True, exist_ok=True)
-                ctx = await pw.chromium.launch_persistent_context(
+                ctx = await launch_persistent_context_with_recovery(
+                    pw.chromium,
                     user_data_dir=str(profile),
                     accept_downloads=True,
                     headless=True,

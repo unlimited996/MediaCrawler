@@ -400,3 +400,212 @@ def chromium_launch_kwargs(browser_type=None) -> Dict[str, Any]:
     candidates.sort(key=lambda x: x[0], reverse=True)
     kwargs["executable_path"] = candidates[0][1]
     return kwargs
+
+
+class BrowserProfileInUseError(RuntimeError):
+    """浏览器 profile 正在使用，或锁的所有者无法安全核验。"""
+
+
+def _browser_profile_log(logger, level: str, message: str) -> None:
+    if logger is not None:
+        getattr(logger, level)(message)
+    else:
+        print(f"[browser-profile] {message}", flush=True)
+
+
+def _read_singleton_owner(profile) -> Optional[Tuple[str, int]]:
+    """读取 Chromium 的 SingletonLock；无法解析时宁可失败也不清锁。"""
+    import os
+
+    lock = profile / "SingletonLock"
+    try:
+        raw = (os.readlink(lock) if lock.is_symlink()
+               else lock.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise BrowserProfileInUseError(
+            f"无法读取 Chromium profile 锁 {lock}，为保护登录态未改动锁文件：{exc}"
+        ) from exc
+
+    hostname, sep, pid_text = raw.strip().rpartition("-")
+    if not sep or not hostname or not pid_text.isdigit() or int(pid_text) <= 0:
+        raise BrowserProfileInUseError(
+            f"Chromium profile 锁内容无法核验（{raw.strip()!r}），"
+            "未改动锁文件；请确认没有浏览器使用该目录后再人工处理"
+        )
+    return hostname, int(pid_text)
+
+
+def _process_uses_profile(pid: int, profile) -> Optional[bool]:
+    """进程是否正以该 profile 运行；True/False/None(存活但无法核验)。"""
+    import os
+    import sys
+    from pathlib import Path
+
+    from .proc_lock import pid_alive
+
+    if not pid_alive(pid):
+        return False
+    if not sys.platform.startswith("linux"):
+        # Windows/macOS 没有可靠的 /proc 命令行可查，PID 存活时保守视为占用。
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except FileNotFoundError:
+        return False                 # 探活到读取之间进程退出
+    except OSError:
+        return None                  # 无权限等情况不能据此清锁
+    if not raw:
+        return False                 # zombie 或刚退出
+
+    args = [part.decode("utf-8", errors="replace")
+            for part in raw.split(b"\0") if part]
+    actual = None
+    for index, arg in enumerate(args):
+        if arg.startswith("--user-data-dir="):
+            actual = arg.split("=", 1)[1]
+            break
+        if arg == "--user-data-dir" and index + 1 < len(args):
+            actual = args[index + 1]
+            break
+    if not actual:
+        return False                 # PID 已复用，并非持有该 profile 的浏览器主进程
+    expected_path = os.path.realpath(os.fspath(profile))
+    actual_path = os.path.realpath(os.path.abspath(actual))
+    return actual_path == expected_path
+
+
+def _running_in_container() -> bool:
+    from pathlib import Path
+
+    return Path("/.dockerenv").exists()
+
+
+def _login_session_active() -> bool:
+    """共享日志卷里的登录页标记仍有效时，跨容器锁不能按陈旧锁处理。"""
+    import time
+    from pathlib import Path
+
+    marker = Path(__file__).resolve().parent.parent / "logs" / ".login_session_active"
+    try:
+        return time.time() - marker.stat().st_mtime <= 20 * 60
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True                  # 状态未知时保守阻止清锁
+
+
+def _quarantine_singleton_files(profile, owner: Tuple[str, int]) -> List[str]:
+    """把三个锁文件改名隔离，不删除，也不触碰 Cookie/History 等登录数据。"""
+    import os
+    import time
+
+    # 移动 SingletonLock 之前再核对一次，避免检查后所有者发生变化。
+    if _read_singleton_owner(profile) != owner:
+        raise BrowserProfileInUseError(
+            "Chromium profile 锁在核验期间发生变化，已取消恢复，请稍后重试")
+
+    stamp = f"{time.time_ns()}-{os.getpid()}"
+    moved: List[str] = []
+    try:
+        # 主锁最后移走：若中途失败，下次仍能识别所有者并重新恢复。
+        for name in ("SingletonCookie", "SingletonSocket", "SingletonLock"):
+            source = profile / name
+            if not os.path.lexists(source):
+                continue
+            target = profile / f"{name}.stale-{stamp}"
+            source.rename(target)
+            moved.append(target.name)
+    except OSError as exc:
+        raise BrowserProfileInUseError(
+            f"隔离陈旧 Chromium 锁失败：{exc}；已保留现场，请检查目录权限") from exc
+    return moved
+
+
+def _recover_stale_singleton_files(profile, logger=None) -> None:
+    """只恢复可安全判定的陈旧锁；真实占用与不可核验状态一律保留。"""
+    import socket
+
+    owner = _read_singleton_owner(profile)
+    if owner is None:
+        return
+    hostname, pid = owner
+    usage = _process_uses_profile(pid, profile)
+    if hostname == socket.gethostname():
+        if usage is not False:
+            detail = ("进程仍在使用该 profile" if usage is True else
+                      "锁指向的进程仍存活，无法确认它是否已复用")
+            raise BrowserProfileInUseError(
+                f"Chromium profile 正被占用（host={hostname}, pid={pid}）：{detail}。"
+                "请关闭正在运行的抓取或登录会话，未改动任何锁文件")
+    else:
+        # 容器重建会换 hostname，而 browser_data 卷仍保留旧容器锁。不同容器
+        # 的 PID 命名空间通常互不可见，因此不能仅凭本地 pid_alive=False 清锁；
+        # 调用方已持有跨进程 OS 租约，这里再挡住 WebUI 登录会话。非容器环境
+        # （例如 NFS 多机共享）无法证明对方已停止，必须人工核验。
+        if usage is True:
+            raise BrowserProfileInUseError(
+                f"Chromium profile 正被可见进程占用（host={hostname}, pid={pid}），"
+                "未改动任何锁文件")
+        if not _running_in_container():
+            raise BrowserProfileInUseError(
+                f"Chromium profile 锁来自另一台主机（host={hostname}, pid={pid}），"
+                "当前环境无法安全判断对方是否仍存活，未改动任何锁文件")
+        if _login_session_active():
+            raise BrowserProfileInUseError(
+                "WebUI 原版登录页会话仍在使用 Chromium profile，未改动任何锁文件；"
+                "请先关闭登录会话")
+
+    moved = _quarantine_singleton_files(profile, owner)
+    _browser_profile_log(
+        logger, "warning",
+        f"检测到可恢复的陈旧 Chromium profile 锁（host={hostname}, pid={pid}），"
+        f"已隔离 {len(moved)} 个锁文件并保留备份；Cookie/登录数据未改动")
+
+
+async def launch_persistent_context_with_recovery(
+        chromium, user_data_dir: str, logger=None, **kwargs) -> BrowserContext:
+    """带跨进程租约和陈旧锁恢复的 persistent context 启动。
+
+    租约由操作系统持有，进程崩溃/容器停止会自动释放；正常关闭 BrowserContext
+    时也会释放。Chromium 自身的 SingletonLock 只是记录型文件，不能替代该租约。
+    """
+    from pathlib import Path
+
+    from .proc_lock import acquire_lock, release_lock
+
+    profile = Path(user_data_dir).expanduser().absolute()
+    profile.mkdir(parents=True, exist_ok=True)
+    lease = acquire_lock(profile / ".mediacrawler_browser.lock")
+    if lease is None:
+        raise BrowserProfileInUseError(
+            f"Chromium profile 正被另一个抓取或登录会话使用：{profile}。"
+            "本次未清理锁，也未启动第二个浏览器")
+
+    try:
+        _recover_stale_singleton_files(profile, logger=logger)
+        context = await chromium.launch_persistent_context(
+            user_data_dir=str(profile), **kwargs)
+    except Exception:
+        release_lock(lease)
+        raise
+
+    released = False
+
+    def _release(_event=None) -> None:
+        nonlocal released
+        if not released:
+            released = True
+            release_lock(lease)
+
+    try:
+        context.once("close", _release)
+    except Exception:
+        _release()
+        try:
+            await context.close()
+        except Exception:
+            pass
+        raise
+    return context

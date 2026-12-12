@@ -46,7 +46,11 @@ from model.m_xiaohongshu import NoteUrlInfo, CreatorUrlInfo
 from proxy.proxy_ip_pool import IpInfoModel, create_ip_pool
 from store import xhs as xhs_store
 from tools import anti_risk, utils
-from tools.crawler_util import chromium_launch_kwargs, system_playwright_proxy
+from tools.crawler_util import (
+    chromium_launch_kwargs,
+    launch_persistent_context_with_recovery,
+    system_playwright_proxy,
+)
 from tools.cdp_browser import CDPBrowserManager
 from var import crawler_type_var, source_keyword_var
 
@@ -2190,8 +2194,10 @@ class XiaoHongShuCrawler(AbstractCrawler):
             # feat issue #14
             # we will save login state to avoid login every time
             user_data_dir = os.path.join(os.getcwd(), "browser_data", config.USER_DATA_DIR % config.PLATFORM)  # type: ignore
-            browser_context = await chromium.launch_persistent_context(
+            browser_context = await launch_persistent_context_with_recovery(
+                chromium,
                 user_data_dir=user_data_dir,
+                logger=utils.logger,
                 accept_downloads=True,
                 headless=headless,
                 proxy=playwright_proxy,  # type: ignore
