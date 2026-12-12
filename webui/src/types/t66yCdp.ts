@@ -56,6 +56,15 @@ export interface T66yCdpItem {
   image_urls_origin?: string[]
   /** 已转储到 S3 的图片地址（按原站顺序对应 image_urls_origin） */
   image_s3_urls?: string[]
+  /** 正文视频直链（原站 `<video src>`，按正文顺序去重） */
+  video_urls?: string[]
+  /** 视频转储状态：与图片同一套语义（优先 object_url，失败回落 source_url） */
+  videos?: T66yCdpVideo[]
+  /**
+   * 正文分块（仅详情接口返回）：文本 / 图片 / 视频**按原文顺序**。
+   * 详情页据此把视频显示在它原本的位置，而不是统一堆到文末。
+   */
+  content_blocks?: T66yCdpBlock[]
   /**
    * 详情页抓到的附加信息。
    * 磁力链接放在这里：`magnet_links` 是 `magnet:?xt=urn:btih:...` 数组
@@ -75,8 +84,28 @@ export interface T66yCdpItem {
   updated_at?: string | null
 }
 
-/** 已删除帖子（黑名单） */
-export interface T66yCdpDeleted {
+/** 正文视频：原站直链 + S3 转储状态（与 xhs 的 video_asset 同一套链路） */
+export interface T66yCdpVideo {
+  /** 原站直链（正文里 `<video src>`） */
+  source_url: string
+  /** S3 播放地址（后端 /videos/{id}/stream，307 到预签名 URL）；未转储为 null */
+  object_url?: string | null
+  /** none=未登记 / pending / uploading / uploaded / failed */
+  status: 'none' | 'pending' | 'uploading' | 'uploaded' | 'failed' | string
+  id?: number | null
+  duration_sec?: number | null
+  original_size_bytes?: number | null
+  stored_size_bytes?: number | null
+  last_error?: string | null
+}
+
+/** 正文分块：文本 / 图片组 / 视频，顺序与原文一致 */
+export type T66yCdpBlock =
+  | { type: 'text'; text: string }
+  | { type: 'images'; urls: string[]; indexes: number[] }
+  | { type: 'video'; url: string }
+
+/** 已删除帖子（黑名单） */export interface T66yCdpDeleted {
   item_key: string
   category_fid?: number
   title?: string | null

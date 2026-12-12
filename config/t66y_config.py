@@ -88,6 +88,10 @@ T66Y_ENABLE_COMMENTS = _env_bool("T66Y_ENABLE_COMMENTS", True)
 T66Y_ENABLE_MAGNETS = _env_bool("T66Y_ENABLE_MAGNETS", True)
 #: 是否解析图片 URL
 T66Y_ENABLE_IMAGES = _env_bool("T66Y_ENABLE_IMAGES", True)
+#: 正文视频是否自动转储到 S3 `videos` 桶（与小红书同一条链路）。
+#: 打开后抓取时只**登记**一条 video_asset（不发视频请求、不阻塞抓取），
+#: 真正的下载/转码/上传由 library 的视频批处理异步完成。
+T66Y_VIDEO_BACKUP = _env_bool("T66Y_VIDEO_BACKUP", True)
 #: 是否尝试把图片下载到本地（关闭则只存 URL，状态记为 pending）
 T66Y_DOWNLOAD_IMAGES = _env_bool("T66Y_DOWNLOAD_IMAGES", True)
 #: 单个帖子最多尝试下载多少张图片（超出的只保存 URL，状态记为 skipped）。

@@ -104,7 +104,7 @@ function App() {
           ) : view === 'videos' ? (
             <VideoTasksView />
           ) : view === 't66y-cdp' ? (
-            <T66yCdpView />
+            <T66yCdpView itemId={route.storyId} navigate={navigate} />
           ) : view === 'config' ? (
             <ConfigAdminView />
           ) : view === 'guest' ? (

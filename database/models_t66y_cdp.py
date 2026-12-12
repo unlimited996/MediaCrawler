@@ -129,6 +129,11 @@ class T66yCdpItem(Base):
     reply_count = Column(Integer, comment="回复数（站点声明）")
     like_count = Column(Integer, comment="点赞数")
     image_urls = Column(JsonType, default=list, comment="正文图片 URL 列表")
+    #: 正文里的视频直链（`<video src='...mp4'>`），按正文出现顺序去重。
+    #: 站点把视频内嵌在正文 HTML 里，抽正文时只留下兜底文案
+    #: 「您的浏览器不支持 video 标签」，所以必须单独解析出来：
+    #: 详情页据此渲染播放器，抓取时据此登记 S3 转储。
+    video_urls = Column(JsonType, default=list, comment="正文视频直链列表")
 
     # ---- 来源信息 ----
     source_url = Column(Text, nullable=False, comment="来源 URL（帖子详情页）")

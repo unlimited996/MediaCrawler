@@ -96,6 +96,8 @@ class PostItem:
     publish_time_text: str = ""
     is_topic: bool = False
     image_urls: List[str] = field(default_factory=list)
+    #: 正文里的视频直链（`<video src=...>`），按出现顺序、已去重
+    video_urls: List[str] = field(default_factory=list)
     magnet_links: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -110,6 +112,7 @@ class PostItem:
             "publish_time_text": self.publish_time_text,
             "is_topic": self.is_topic,
             "image_urls": list(self.image_urls),
+            "video_urls": list(self.video_urls),
             "magnet_links": list(self.magnet_links),
         }
 

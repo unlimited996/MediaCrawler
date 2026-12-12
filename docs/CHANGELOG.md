@@ -5,6 +5,55 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 新增：草榴正文视频转储 S3 + 详情页按原位置播放；页面整体对齐小红书
+
+现象：草榴详情页看不到视频，只显示一句「您的浏览器不支持 video 标签」。
+
+根因：站点把视频内嵌在正文里
+`<video src='...mp4' controls='controls'>您的浏览器不支持 video 标签。</video>`。
+以前正文只抽纯文本，标签被剥掉、**只剩标签内那句兜底文案**，于是它变成了
+"正文"，视频本体从未进入数据层，更没有进 S3 —— 自然也没法播。
+
+改动：
+- **解析**（`media_platform/t66y/parser.py`）
+  - 新增 `extract_videos()`：识别 `src` / `data-src` / `data-original`，
+    单双引号都认，相对地址按 base_url 补全，按出现顺序去重；
+  - 新增 `split_blocks()`：把正文切成有序块 `text / images / video`，
+    连续图片合并成一组并带全文下标（前端看图弹窗按它定位）；
+  - 新增 `strip_video_fallback()`：抽纯文本时整段丢掉 `<video>`，
+    「您的浏览器不支持 video 标签」不再混进正文。
+- **数据**（`models_t66y_cdp` + `t66y_cdp_migrate`）
+  - `t66y_cdp_item` 新增 `video_urls JSONB`（生产库已 ALTER 完成）；
+  - `store_cdp.upsert_item` 落库视频直链；`_item_dict` 返回
+    `video_urls` / `videos`（含转储状态与 `/videos/{id}/stream` 播放地址）/
+    `content_blocks`（仅详情接口计算，列表不算）。
+- **抓取**（`cdp_crawler`）
+  - 详情解析出视频后自动 `enqueue_video(platform="t66y", content_id=tid)`，
+    只写一行、不发视频请求，不拖慢 1/10 的抓取节奏；
+  - 开关 `T66Y_VIDEO_BACKUP`（默认开）。
+- **转储链路**（`tools/video_store`）
+  - 复用小红书同一条 `video_asset` + `run_video_batch` 管线；
+  - `_referer_for_platform` 支持按来源平台给 Referer：草榴视频挂在
+    imgly.net / thumbsnap.com 等第三方图床，按域名只能推断到 baidu 兜底值，
+    带站点 Referer 才符合图床口径（与取图链路一致）。
+- **存量回填**（新增 `tools/t66y_video_backfill.py`）
+  - 只扫 `content_html ilike '%<video%'`（1479 条），重新解析 → 回写 →
+    登记转储；默认 dry-run，`--apply` 落库，`--limit` 限流。
+- **前端**
+  - 新增 `components/data/T66yVideo.tsx`：原地播放（优先 S3，未转储先直连
+    原站试播）、状态角标（未转储/转储中/失败）、一键「转储到 S3」；
+  - `T66yCdpView` 整体对齐小红书：页头 + 同规格筛选条（h-8/text-xs/胶囊标签）、
+    卡片列表、**详情改为独立路由** `#/t66y-cdp/{id}`（可刷新/后退/分享）、
+    白卡详情（作者行 → 标题 → 正文分块 → 标签 → 互动栏 → 磁力 → 来源）；
+  - 图片改用全局 `ImageViewer`（左右按钮 + ←/→ 快捷键 + 缩放/拖拽），
+    与小红书详情页同一套看图体验（t66y 原先那套独立灯箱下线）；
+  - 左侧栏目分组保留，新增**竖排居中的整栏收纳按钮**（状态记 localStorage）；
+  - 去掉页面内「刷新 / 抓取」按钮：抓取只由「抓取 / 定时任务」菜单触发，
+    列表靠轮询（抓取中 8s）与抓取结束事件自动刷新。
+- 测试：新增 `tests/test_t66y_video.py`（7 项：引号/相对地址/去重/兜底文案/
+  分块顺序/图片分组下标/纯文本）。
+
+
 ## [2026-12-12] 修复：容器内浏览器被有头启动（Missing X server / TargetClosedError）
 
 现象：定时任务与手动抓取全部秒退，子进程退出码 1，日志尾部只有

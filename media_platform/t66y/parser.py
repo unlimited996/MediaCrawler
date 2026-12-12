@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import html as html_lib
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urljoin
 
 from .field import Board, PostItem, ThreadDetail, ThreadItem
@@ -187,6 +187,8 @@ def _match_div(html: str, start: int) -> Tuple[str, int]:
 # ---------------------------------------------------------------------------
 
 _IMG_RE = re.compile(r"<img\b[^>]*>", re.I)
+#: `<video ...>fallback</video>` 整段（站点写法：`<video src='x.mp4' controls='controls'>`）
+_VIDEO_TAG_RE = re.compile(r"<video\b[^>]*>", re.I)
 _ATTR_RE = re.compile(r"([a-zA-Z_][\w-]*)\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))")
 #: 站点自己的表情/图标/占位图，不是帖子图片
 _CHROME_URL_MARKERS = (
@@ -243,9 +245,36 @@ def extract_images(fragment: str, base_url: str = "") -> List[str]:
     return urls
 
 
+def extract_videos(fragment: str, base_url: str = "") -> List[str]:
+    """从正文 HTML 提取视频直链。
+
+    站点正文里的视频写法是（单引号属性）：
+
+        <video src='https://imgly.net/i/2026/05/02/b2f6b1d4.mp4'
+               controls='controls' loop='true'>您的浏览器不支持 video 标签。</video>
+
+    标签内的「您的浏览器不支持 video 标签」是**给不支持 video 的浏览器看的
+    兜底文案**，`strip_tags()` 抽正文时会把它当成正文留下 —— 这就是详情页
+    出现这句话、却看不到视频的原因。
+
+    取址顺序：`src` → `data-src` → `data-original`（懒加载写法）。
+    相对地址按 base_url 补全，按 URL 去重、保持正文出现顺序。
+    """
+    urls: List[str] = []
+    for tag in _VIDEO_TAG_RE.findall(fragment or ""):
+        attrs = _img_attrs(tag)
+        raw = (attrs.get("src") or attrs.get("data-src")
+               or attrs.get("data-original") or "").strip()
+        if not raw:
+            continue
+        url = normalize_url(raw, base_url) if base_url else raw
+        if url and url not in urls:
+            urls.append(url)
+    return urls
+
+
 def extract_magnets(fragment: str) -> List[str]:
     """提取磁力链接（按 btih 哈希去重）。
-
     站点的磁力有**两种形态**，都要认：
 
     1. 正文里直接写 ``magnet:?xt=urn:btih:<hash>``；
@@ -566,13 +595,16 @@ def _parse_post_block(pid: str, block: str, base_url: str) -> Optional[PostItem]
         pid=pid_key,
         floor=floor,
         author=author,
-        content_text=strip_tags(content_html),
+        # 纯文本里去掉 <video> 整段：站点在标签内写的兜底文案
+        # 「您的浏览器不支持 video 标签」不是正文，留着会出现在详情页。
+        content_text=strip_tags(strip_video_fallback(content_html)),
         content_html=content_html.strip(),
         like_count=like_count,
         publish_ts=publish_ts,
         publish_time_text=publish_text,
         is_topic=is_topic,
         image_urls=extract_images(content_html, base_url),
+        video_urls=extract_videos(content_html, base_url),
         magnet_links=extract_magnets(content_html),
     )
 
@@ -731,3 +763,91 @@ def is_forbidden(html: str) -> bool:
         return False
     head = html[:3000]
     return any(m in head for m in FORBIDDEN_MARKERS)
+
+
+# ---------------------------------------------------------------------------
+# 正文分块：文本 / 图片 / 视频按**原顺序**切分
+# ---------------------------------------------------------------------------
+
+#: 正文里需要单独成块的媒体标签（视频在前，避免 <video> 被 <img> 规则漏掉）
+_MEDIA_TOKEN_RE = re.compile(r"<video\b[^>]*>|<img\b[^>]*>", re.I)
+#: `<video ...>兜底文案</video>` 整段（抽纯文本时要整段丢掉）
+_VIDEO_BLOCK_RE = re.compile(r"<video\b[^>]*>.*?</video\s*>", re.I | re.S)
+
+
+def strip_video_fallback(fragment: str) -> str:
+    """去掉 `<video>` 整段（含「您的浏览器不支持 video 标签」兜底文案）。
+
+    只在**抽纯文本**时用：正文 HTML 要保留视频标签给前端渲染播放器，
+    但纯文本里那句兜底文案不是帖子内容，留着就会在详情页正文里出现
+    「您的浏览器不支持 video 标签」——正是用户反馈的那个现象。
+    """
+    return _VIDEO_BLOCK_RE.sub("\n", fragment or "")
+
+
+def split_blocks(fragment: str, base_url: str = "") -> List[Dict[str, Any]]:
+    """把正文 HTML 切成有序块：`text` / `images` / `video`。
+
+    为什么在后端切：详情页要「视频在原位置显示」，而前端直接渲染站点
+    HTML 既有 XSS 风险、又会把整段样式带进来。后端切块后前端只渲染
+    受控的三种块，顺序与原文一致。
+
+    * 连续多张图片合并成一个 `images` 块（前端按网格渲染，与小红书一致）；
+    * `images` 块里的 `indexes` 是该图在**全文图片顺序**里的下标，
+      前端用它打开大图弹窗时能定位到正确的那一张（与 image_urls 对齐）。
+    """
+    blocks: List[Dict[str, Any]] = []
+    seen_images: Dict[str, int] = {}
+    image_seq = 0
+    cursor = 0
+    fragment = fragment or ""
+
+    def _flush_text(raw: str) -> None:
+        text = strip_tags(strip_video_fallback(raw)).strip()
+        if not text:
+            return
+        if blocks and blocks[-1]["type"] == "text":
+            blocks[-1]["text"] += "\n" + text
+        else:
+            blocks.append({"type": "text", "text": text})
+
+    for m in _MEDIA_TOKEN_RE.finditer(fragment):
+        _flush_text(fragment[cursor:m.start()])
+        cursor = m.end()
+        tag = m.group(0)
+        attrs = _img_attrs(tag)
+        if tag[:6].lower() == "<video":
+            raw = (attrs.get("src") or attrs.get("data-src")
+                   or attrs.get("data-original") or "").strip()
+            if raw:
+                blocks.append({
+                    "type": "video",
+                    "url": normalize_url(raw, base_url) if base_url else raw,
+                })
+            # 跳过整个 <video>…</video>：标签内的「您的浏览器不支持 video 标签」
+            # 是兜底文案，若只跳过开标签，它会作为后续文本被 flush 出来。
+            close = fragment.lower().find("</video", m.end())
+            if close != -1:
+                end = fragment.find(">", close)
+                cursor = end + 1 if end != -1 else close + 7
+            continue
+        raw = (attrs.get("ess-data") or attrs.get("src")
+               or attrs.get("data-src") or "").strip()
+        if not raw or any(k in raw.lower() for k in _CHROME_URL_MARKERS):
+            continue
+        url = normalize_url(raw, base_url) if base_url else raw
+        if not url:
+            continue
+        if url in seen_images:
+            continue
+        idx = image_seq
+        seen_images[url] = idx
+        image_seq += 1
+        if blocks and blocks[-1]["type"] == "images":
+            blocks[-1]["urls"].append(url)
+            blocks[-1]["indexes"].append(idx)
+        else:
+            blocks.append({"type": "images", "urls": [url], "indexes": [idx]})
+
+    _flush_text(fragment[cursor:])
+    return blocks

@@ -237,9 +237,11 @@ async def enqueue_video(session, *, platform: str, content_id: str,
     return row.id
 
 
-async def _fetch_to_file(client: httpx.AsyncClient, url: str, dst: Path) -> Dict[str, Any]:
+async def _fetch_to_file(client: httpx.AsyncClient, url: str, dst: Path,
+                        platform: str = "") -> Dict[str, Any]:
     """流式下载到临时文件；返回原始大小 / Content-Type，绝不整包读进内存。"""
-    headers = {"User-Agent": USER_AGENT, "Referer": _referer_for_platform(url)}
+    headers = {"User-Agent": USER_AGENT,
+               "Referer": _referer_for_platform(url, platform)}
     size = 0
     ctype = ""
     async with client.stream("GET", url, headers=headers,
@@ -268,10 +270,17 @@ async def _fetch_to_file(client: httpx.AsyncClient, url: str, dst: Path) -> Dict
     return {"size": size, "content_type": ctype, "source_kind": "file"}
 
 
-def _referer_for_platform(url: str) -> str:
-    """按来源平台给 Referer（xhs CDN 缺 Referer 直接 403）。"""
+def _referer_for_platform(url: str, platform: str = "") -> str:
+    """按来源平台给 Referer（xhs CDN 缺 Referer 直接 403）。
+
+    已知 `platform` 时优先用它：草榴正文视频挂在第三方图床（imgly.net /
+    thumbsnap.com），从 URL 推不出站点，按域名推断只能退到 baidu 这个
+    兜底值；而带站点 Referer 才是这些图床认可的口径（取图链路同此约定）。
+    """
     from tools import fetch_proxy
 
+    if platform and fetch_proxy.referer_for(platform) != fetch_proxy.referer_for(""):
+        return fetch_proxy.referer_for(platform)
     return fetch_proxy.referer_for(fetch_proxy.platform_of_url(url))
 
 
@@ -316,7 +325,8 @@ async def _transcode_hls_url(url: str, dst: Path, proxy: str = "") -> Dict[str, 
             "source_kind": "hls"}
 
 
-async def _pull_source(url: str, src: Path, out: Path, row_id: int) -> Dict[str, Any]:
+async def _pull_source(url: str, src: Path, out: Path, row_id: int,
+                       platform: str = "") -> Dict[str, Any]:
     """取回并归一化单个候选地址：**直连优先，失败改走 FETCH_PROXY 代理**。
 
     代理只影响「下载/取流」这一段；上传仍走内网 endpoint 那套逻辑。
@@ -342,7 +352,7 @@ async def _pull_source(url: str, src: Path, out: Path, row_id: int) -> Dict[str,
                     return info
                 log_event(row_id, "下载中…" if not use_proxy
                           else f"下载中（经代理 {fetch_proxy.mask_proxy(proxy)}）…")
-                info = await _fetch_to_file(client, url, src)
+                info = await _fetch_to_file(client, url, src, platform)
                 log_event(row_id, f"下载完成：{info.get('size')} 字节")
                 _check_cancel(row_id)
                 probe = await probe_video(src)
@@ -411,7 +421,7 @@ async def archive_video(session, row: VideoAsset, settings,
             out = tmp_dir / "normalized.mp4"
             try:
                 # 直连优先，失败改用 FETCH_PROXY 代理再试一次（见 _pull_source）
-                info = await _pull_source(url, src, out, row.id)
+                info = await _pull_source(url, src, out, row.id, row.platform)
                 via_proxy = bool(info.pop("via_proxy", False))
                 # 归一化产物落盘后统一用 out；ffmpeg 不可用时降级为源文件
                 if not out.exists() and src.exists():

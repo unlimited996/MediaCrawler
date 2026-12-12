@@ -226,3 +226,6 @@ purge_manifest_*.txt
 
 # 临时调试目录（一次性 venv / 探针脚本，绝不入库）
 .temp/
+
+# 项目内 AI 工作区（记忆/日志，不入库）
+.workbuddy-ai/

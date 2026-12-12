@@ -46,12 +46,22 @@ function parseHash(): RouteState {
       }
     }
   }
+  // 草榴（t66y-cdp）详情：与 data 视图一样把 id 写进 URL，
+  // 刷新 / 分享 / 浏览器后退都能回到同一条帖子。
+  if (view === 't66y-cdp' && seg[1]) {
+    const n = Number.parseInt(seg[1], 10)
+    if (n > 0) storyId = n
+  }
   return { view, platform, storyId }
 }
 
 function toHash({ view, platform, storyId }: RouteState): string {
   let h = `#/${view}`
   if ((view === 'data' || view === 'guest') && platform) h += `/${platform}`
+  if (view === 't66y-cdp') {
+    if (storyId) h += `/${storyId}`
+    return h
+  }
   if (storyId) h += `/story/${storyId}`
   return h
 }

@@ -37,6 +37,10 @@ MIGRATIONS = {
         ("cate_id", "INTEGER", "cate_id INTEGER DEFAULT 0"),
         ("cate_name", "TEXT", "cate_name TEXT"),
         ("tags", "JSON", "tags JSON"),
+        # 2026-12-12：正文视频直链。站点把视频内嵌在正文里
+        # （`<video src='...mp4'>`），不单独存的话详情页只剩兜底文案
+        # 「您的浏览器不支持 video 标签」，也无法登记 S3 转储。
+        ("video_urls", "JSON", "video_urls JSON"),
     ],
 }
 

@@ -1470,6 +1470,7 @@ class T66yCdpCrawler:
         content_html = ""
         summary = ""
         image_urls: List[str] = []
+        video_urls: List[str] = []
         magnet_links: List[str] = []
         published_ts = item.publish_ts
         author = item.author
@@ -1501,6 +1502,7 @@ class T66yCdpCrawler:
                 content_text = topic.content_text
                 content_html = topic.content_html
                 image_urls = topic.image_urls
+                video_urls = list(getattr(topic, "video_urls", []) or [])
                 published_ts = topic.publish_ts or published_ts
                 author = topic.author or author
             # 磁力链接：详情页正文 HTML 里**直接就有** magnet: URI
@@ -1533,7 +1535,7 @@ class T66yCdpCrawler:
         if db is not None:
             await self._save_item(db, store, board, item, content_text, content_html,
                                  summary, image_urls, published_ts, author, source_url,
-                                 raw_json)
+                                 raw_json, video_urls)
             # ⚠️ **每条抓完立即提交**（页级 session 只是为了复用连接，
             # 不是为了攒一个大事务）。
             # 之前是「整页 100 条处理完才 commit」，而详情页每条要 10s
@@ -1551,15 +1553,16 @@ class T66yCdpCrawler:
                 return
             await self._save_item(own_db, store, board, item, content_text, content_html,
                                   summary, image_urls, published_ts, author, source_url,
-                                  raw_json)
+                                  raw_json, video_urls)
 
     async def _save_item(
         self, db, store, board: Board, item: ThreadItem,
         content_text: str, content_html: str, summary: str,
         image_urls: List[str], published_ts: int, author: str, source_url: str,
         raw_json: Optional[Dict[str, Any]] = None,
+        video_urls: Optional[List[str]] = None,
     ) -> None:
-        """把一条帖子落库（去重）。"""
+        """把一条帖子落库（去重），并把正文视频登记到 S3 转储队列。"""
         is_new = await store.upsert_item(
             db,
             item_key=str(item.tid),
@@ -1576,6 +1579,7 @@ class T66yCdpCrawler:
             reply_count=item.reply_count,
             like_count=item.like_count,
             image_urls=image_urls,
+            video_urls=video_urls,
             source_url=source_url,
             board_url=board.url,
             source_site=self.base_url,
@@ -1591,3 +1595,40 @@ class T66yCdpCrawler:
             f"[t66y-cdp] tid={item.tid} 已落库"
             f"（{'新增' if is_new else '更新'}，累计新增 {self.stats.items_new}）"
         )
+        await self._enqueue_videos(db, str(item.tid), video_urls)
+
+    async def _enqueue_videos(
+        self, db, tid: str, video_urls: Optional[List[str]],
+    ) -> None:
+        """把正文视频登记到 `video_asset`（复用小红书的 S3 转储链路）。
+
+        只写一行、**不发任何视频请求**，所以不会拖慢抓取节奏（站点
+        robots.txt 声明 1/10）。真正的下载 → 转码 H.264/AAC → 上传
+        `videos` 桶由 library 的批处理（tools/video_store.run_video_batch）
+        异步完成，完成后详情页自动可播。
+
+        失败只告警不抛出：转储是增强能力，不能让「登记失败」把已抓到的
+        正文一起回滚掉（例如 video_asset 表还没建、S3 未配置）。
+        """
+        if not video_urls:
+            return
+        if not getattr(t66y_config, "T66Y_VIDEO_BACKUP", True):
+            return
+        try:
+            from tools.video_store import enqueue_video
+
+            vid = await enqueue_video(
+                db,
+                platform="t66y",
+                content_id=tid,
+                source_url=video_urls[0],
+                backup_urls=list(video_urls[1:]),
+            )
+            if vid:
+                utils.logger.info(
+                    f"[t66y-cdp] tid={tid} 视频已登记转储"
+                    f"（{len(video_urls)} 段，asset#{vid}）"
+                )
+        except Exception as e:  # noqa: BLE001
+            utils.logger.warning(
+                f"[t66y-cdp] tid={tid} 视频登记失败（不影响入库）：{e}")

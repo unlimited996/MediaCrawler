@@ -303,6 +303,7 @@ class T66yCdpStore:
         reply_count: int = 0,
         like_count: int = 0,
         image_urls: Optional[Sequence[str]] = None,
+        video_urls: Optional[Sequence[str]] = None,
         source_url: str = "",
         board_url: str = "",
         source_site: str = "",
@@ -340,6 +341,9 @@ class T66yCdpStore:
         row.like_count = like_count or row.like_count
         if image_urls:
             row.image_urls = list(image_urls)
+        # 视频直链：只在**解析到**时覆盖（详情页没抓到视频不应把已有记录抹掉）
+        if video_urls:
+            row.video_urls = list(video_urls)
         row.source_url = source_url or row.source_url
         row.board_url = board_url or row.board_url
         row.source_site = source_site or row.source_site
@@ -616,8 +620,13 @@ class T66yCdpStore:
             s3_map = await self._s3_object_map(
                 session, [str(r.item_key) for r in page_rows]
             )
+            video_map = await self._video_asset_map(
+                session, [str(r.item_key) for r in page_rows]
+            )
             return total, [
-                self._item_dict(r, s3_map.get(str(r.item_key))) for r in page_rows
+                self._item_dict(r, s3_map.get(str(r.item_key)),
+                                video_map.get(str(r.item_key)))
+                for r in page_rows
             ]
 
         total = (await session.execute(count_q)).scalar_one()
@@ -627,8 +636,13 @@ class T66yCdpStore:
         s3_map = await self._s3_object_map(
             session, [str(r.item_key) for r in rows]
         )
+        video_map = await self._video_asset_map(
+            session, [str(r.item_key) for r in rows]
+        )
         return total, [
-            self._item_dict(r, s3_map.get(str(r.item_key))) for r in rows
+            self._item_dict(r, s3_map.get(str(r.item_key)),
+                            video_map.get(str(r.item_key)))
+            for r in rows
         ]
 
     async def group_by_category(
@@ -728,7 +742,59 @@ class T66yCdpStore:
             return None
         # 图片的 S3 地址走标准链路（media_attachment → media_backup）
         s3_map = await self._s3_object_map(session, [str(row.item_key)])
-        return self._item_dict(row, s3_map.get(str(row.item_key)))
+        # 视频转储状态走 video_asset（与小红书同一张表、同一套批处理）
+        video_map = await self._video_asset_map(session, [str(row.item_key)])
+        data = self._item_dict(row, s3_map.get(str(row.item_key)),
+                               video_map.get(str(row.item_key)))
+        # 详情页要「视频在原位置显示」：按正文顺序切块（文本 / 图片 / 视频）。
+        # 只在详情接口算，列表接口不算 —— 一页 20 条正文各解析一次没必要。
+        try:
+            from .parser import split_blocks
+
+            data["content_blocks"] = split_blocks(
+                row.content_html or "", row.source_url or "")
+        except Exception:  # noqa: BLE001
+            data["content_blocks"] = []
+        return data
+
+    @staticmethod
+    async def _video_asset_map(
+        session: AsyncSession, keys: Sequence[str],
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """按 item_key 取视频转储记录（platform=t66y）。
+
+        与图片的 media_backup 分开：视频复用 `video_asset`（xhs 那条链路），
+        一张表管全部平台，批处理/重试/终止都不用为草榴再写一套。
+        """
+        from database.models_v2 import VideoAsset
+
+        keys = [str(k) for k in keys if k]
+        if not keys:
+            return {}
+        rows = (await session.execute(
+            select(VideoAsset).where(
+                VideoAsset.platform == "t66y",
+                VideoAsset.content_id.in_(keys),
+            ).order_by(VideoAsset.id)
+        )).scalars().all()
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for v in rows:
+            out.setdefault(str(v.content_id), []).append({
+                "id": v.id,
+                "source_url": v.source_url,
+                "status": v.status,
+                "bucket": v.bucket,
+                "object_key": v.object_key,
+                "mime_type": v.mime_type,
+                "original_size_bytes": v.original_size_bytes,
+                "stored_size_bytes": v.stored_size_bytes,
+                "duration_sec": float(v.duration_sec) if v.duration_sec else None,
+                "codec_v": v.codec_v,
+                "codec_a": v.codec_a,
+                "last_error": v.last_error,
+                "uploaded_at": v.uploaded_at.isoformat() if v.uploaded_at else None,
+            })
+        return out
 
     async def count_items(self, session: AsyncSession) -> Dict[str, int]:
         total = (await session.execute(
@@ -802,7 +868,8 @@ class T66yCdpStore:
 
     @staticmethod
     def _item_dict(r: T66yCdpItem,
-                   s3_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                   s3_map: Optional[Dict[str, str]] = None,
+                   video_assets: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         # 图片：**优先用 S3 备份地址，原站 CDN 地址仅作为备用**。
         #
         # ⚠️ 为什么要拆成几个字段（而不是像以前那样把 S3 地址直接顶替进
@@ -839,6 +906,39 @@ class T66yCdpStore:
         # 展示地址：有 S3 的用 S3，没有的暂时用原站（尚未转储）
         display_images = [_s3_url(s3_map[u]) if u in s3_map else u
                           for u in origin_images]
+
+        # ---- 视频 ----
+        # video_urls 是**原站直链**（正文里 `<video src=...>` 抽出来的）。
+        # 存量 13 万条在加列前入库，字段为空 —— 这里就地解析 content_html 兜底，
+        # 不必等回填工具跑完才能看到视频。
+        origin_videos = [u for u in (r.video_urls or []) if u]
+        if not origin_videos and r.content_html:
+            try:
+                from .parser import extract_videos
+
+                origin_videos = extract_videos(r.content_html)
+            except Exception:  # noqa: BLE001
+                origin_videos = []
+        # 转储记录按 source_url 对齐到正文顺序：一条帖子可能有多段视频
+        by_source = {str(v.get("source_url") or ""): v
+                     for v in (video_assets or [])}
+        videos: List[Dict[str, Any]] = []
+        for url in origin_videos:
+            asset = by_source.get(url) or {}
+            object_url = None
+            if asset.get("object_key") and asset.get("id"):
+                object_url = library_api(f"videos/{asset['id']}/stream")
+            videos.append({
+                "source_url": url,
+                # 与图片同一套语义：优先 S3（object_url），失败回落原站直链
+                "object_url": object_url,
+                "status": asset.get("status") or ("pending" if asset else "none"),
+                "id": asset.get("id"),
+                "duration_sec": asset.get("duration_sec"),
+                "original_size_bytes": asset.get("original_size_bytes"),
+                "stored_size_bytes": asset.get("stored_size_bytes"),
+                "last_error": asset.get("last_error"),
+            })
         return {
             "id": r.id,
             "item_key": r.item_key,
@@ -859,6 +959,9 @@ class T66yCdpStore:
             "image_urls_origin": origin_images,
             # 已转储到 S3 的那部分（按原站顺序对应）
             "image_s3_urls": s3_images,
+            # 视频：原站直链 + 转储状态（前端据此渲染播放器 / 转储按钮）
+            "video_urls": origin_videos,
+            "videos": videos,
             "source_url": r.source_url or "",
             "board_url": r.board_url or "",
             "source_site": r.source_site or "",
