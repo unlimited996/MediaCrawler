@@ -133,6 +133,22 @@ services:
       # 丢给它只会白等超时。默认指向下面的 socks2http sidecar；若外部已有
       # Privoxy 等 HTTP 入口，在 .env 里覆盖成那个地址即可。
       FETCH_PROXY_HTTP: ${FETCH_PROXY_HTTP:-http://socks2http:8118}
+      # ---- 图片备份批处理（吞吐调参，改完 up -d 生效）----
+      # 每批条数 / 批内并发：默认 200/16（原写死 100/8）。带宽富余可到 300/24，
+      # 但要看代理与 S3 出口是否扛得住（观察失败率与上传耗时）。
+      MEDIA_BACKUP_BATCH_LIMIT: ${MEDIA_BACKUP_BATCH_LIMIT:-200}
+      MEDIA_BACKUP_CONCURRENCY: ${MEDIA_BACKUP_CONCURRENCY:-16}
+      # 每轮最多补建多少条任务（必须小于上传产能，否则队列只涨不消）
+      MEDIA_BACKUP_ENQUEUE_LIMIT: ${MEDIA_BACKUP_ENQUEUE_LIMIT:-60}
+      # 备份循环间隔（秒）
+      MEDIA_BACKUP_INTERVAL_SEC: ${MEDIA_BACKUP_INTERVAL_SEC:-60}
+      # 队列顺序：newest=新图优先（默认，老积压沉底）/ oldest=老积压优先
+      MEDIA_BACKUP_ORDER: ${MEDIA_BACKUP_ORDER:-newest}
+      # ---- 视频备份 ----
+      # 批内并发（默认 3；带宽富余可到 4）
+      VIDEO_BATCH_CONCURRENCY: ${VIDEO_BATCH_CONCURRENCY:-3}
+      # 单条"下载+转码+上传"总超时（下载本身另有 600s 上限）
+      VIDEO_ARCHIVE_TIMEOUT: ${VIDEO_ARCHIVE_TIMEOUT:-1800}
     # 主机有核显（Intel/AMD）时取消下面两行注释，把 /dev/dri 透传给容器，
     # ffmpeg 会自动改用 h264_vaapi 硬件编码（CPU 占用可从 4 核降到 1 核以内）。
     # devices:

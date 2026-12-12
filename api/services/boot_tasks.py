@@ -166,6 +166,10 @@ def start_video_batch() -> None:
 
 #: 每轮最多把多少张 t66y 图片接入 media_attachment（小于单批上传量，避免 pending 堆积）
 T66Y_S3_ENQUEUE_LIMIT = int(os.getenv("T66Y_S3_ENQUEUE_LIMIT", "60"))
+#: 每轮最多补建多少条备份任务（小于上传产能，队列才会下降）
+MEDIA_BACKUP_ENQUEUE_LIMIT = int(os.getenv("MEDIA_BACKUP_ENQUEUE_LIMIT", "60"))
+#: 备份循环间隔（秒）：调小可提高吞吐，但每轮都有固定开销
+MEDIA_BACKUP_INTERVAL_SEC = int(os.getenv("MEDIA_BACKUP_INTERVAL_SEC", "60"))
 
 
 async def t66y_s3_step(engine, phase: str) -> None:
@@ -253,7 +257,7 @@ def start_s3_backup() -> None:
 
                     # ② 入队量必须小于每批上传量，否则 pending 只涨不消
                     # （原来 200 入队 vs 20 上传，队列 10:1 爆炸）
-                    await enqueue_missing(limit=60)
+                    await enqueue_missing(limit=MEDIA_BACKUP_ENQUEUE_LIMIT)
                     await run_backup_batch()
 
                     if engine is not None:
@@ -268,7 +272,7 @@ def start_s3_backup() -> None:
                             await engine.dispose()
                         except Exception:
                             pass
-                await asyncio.sleep(60)
+                await asyncio.sleep(max(5, MEDIA_BACKUP_INTERVAL_SEC))
 
         asyncio.create_task(_bg())
     except Exception as e:

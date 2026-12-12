@@ -740,7 +740,9 @@ async def backfill_story(session, story_id: int) -> Dict[str, Any]:
 
 _STALE_UPLOAD_MIN = int(os.getenv("VIDEO_STALE_UPLOAD_MIN", "15"))
 _ARCHIVE_TIMEOUT = float(os.getenv("VIDEO_ARCHIVE_TIMEOUT", "1800"))
-_BATCH_CONCURRENCY = int(os.getenv("VIDEO_BATCH_CONCURRENCY", "2"))
+#: 批内并发：下载+转码是 IO/CPU 混合型，2 太保守（实测单条 8~18 分钟时
+#: 吞吐只有 1~2 条/小时），默认提到 3；带宽/CPU 富余可调到 4。
+_BATCH_CONCURRENCY = int(os.getenv("VIDEO_BATCH_CONCURRENCY", "3"))
 
 
 #: 本进程正在处理的记录 → 领取时刻（monotonic）。用于区分「真在跑」与「僵尸」。
@@ -994,6 +996,36 @@ async def run_video_batch(limit: int = 5) -> Dict[str, Any]:
 
 
 _BATCH_LOCK = asyncio.Lock()
+
+
+async def restore_videos(session, ids: Optional[List[int]] = None) -> Dict[str, Any]:
+    """把**终态失败**的视频批量恢复回队列（手动操作）。
+
+    终态 = 自动重试已用尽（`ext.manual_required`）或 `retry_count >= max_retries`。
+    这类记录 `claim_pending` 不会再挑，必须人工放行；界面「恢复」按钮与
+    `POST /videos/restore` 都走这里。
+
+    `ids` 为空时恢复**全部**终态失败项（谨慎：可能一次放回上万条）。
+    uploaded / uploading / pending 一律跳过，不会重下已完成的对象。
+    """
+    from sqlalchemy import or_, update
+
+    conds = [VideoAsset.status == "failed"]
+    if ids:
+        conds.append(VideoAsset.id.in_([int(i) for i in ids]))
+    else:
+        conds.append(or_(
+            VideoAsset.retry_count >= VideoAsset.max_retries,
+            VideoAsset.ext["manual_required"].as_boolean().is_(True),
+        ))
+    res = await session.execute(
+        update(VideoAsset).where(*conds).values(
+            status="pending", retry_count=0, last_error=None,
+            next_retry_at=None, last_attempt_at=None,
+        )
+    )
+    await session.commit()
+    return {"ok": True, "restored": int(res.rowcount or 0)}
 
 
 async def retry_video(session, video_id: int) -> Dict[str, Any]:

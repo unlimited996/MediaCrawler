@@ -5,6 +5,35 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 变更：备份吞吐可调 + 新图优先 + 失败终态隔离与恢复 + 视频并发 3
+
+四项落地（此前都是写死或过于保守）：
+
+1. **批处理参数环境变量化**
+   - `MEDIA_BACKUP_BATCH_LIMIT`（默认 100）/ `MEDIA_BACKUP_CONCURRENCY`（默认 8）
+     —— 原来写死在 `tools/media_backup.py`，调参只能改代码；
+   - `MEDIA_BACKUP_ENQUEUE_LIMIT`（默认 60）/ `MEDIA_BACKUP_INTERVAL_SEC`（默认 60）
+     —— 备份循环的入队量与间隔；
+   - compose 两份默认给 200/16（比原 100/8 翻倍），带宽富余可到 300/24。
+2. **队列调度「新图优先」**（`MEDIA_BACKUP_ORDER=newest` 默认）
+   `_due_rows` 改为按 `COALESCE(last_attempt_at, created_at) DESC` 排序：
+   刚入库的图与刚失败待重试的项都在前排，老积压（多为死链）沉底；
+   设 `oldest` 可退回原来的 id 升序。
+3. **失败项终态隔离 + 手动恢复**
+   - 图片：`retry_count >= max_retries` 时置 `status=failed`、`next_retry_at=None`，
+     `_due_rows` 只取 pending/uploading，**不会再被自动挑中**；
+     恢复走既有 `POST /s3-backup/retry`（可带 ids，也可全部）；
+   - 视频：`claim_pending` 只领 `retry_count < max_retries` 的 failed，到顶后
+     `ext.manual_required=True`；新增 `POST /videos/restore`（ids 为空 = 恢复
+     全部终态失败）与 `video_store.restore_videos()`；界面亦可勾选失败项后点
+     「开始备份」（`/videos/start` 同样会把 failed 放回 pending）。
+4. **视频批内并发 2 → 3**（`VIDEO_BATCH_CONCURRENCY` 默认 3）。
+   下载+转码是 IO/CPU 混合，2 太保守（实测单条 8~18 分钟时吞吐仅 1~2 条/小时）。
+
+测试：新增 `tests/test_batch_tuning.py`（16 项：参数解析/非法值回退/顺序切换/
+排序表达式/恢复函数签名/并发与超时默认值）；全量 150 passed。
+
+
 ## [2026-12-12] 新增：下载地址池（按域名自动识别直连/代理）+ 视频暂存复用
 
 ### 1) 地址池 `tools/host_policy.py`

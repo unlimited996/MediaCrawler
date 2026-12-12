@@ -255,6 +255,29 @@ async def start_videos(payload: VideoStartRequest):
         await engine.dispose()
 
 
+class VideoRestoreRequest(BaseModel):
+    """把终态失败项恢复回队列。ids 为空 = 全部终态失败。"""
+
+    ids: List[int] = Field(default_factory=list)
+
+
+@router.post("/restore")
+async def restore_videos(payload: VideoRestoreRequest):
+    """终态失败项「手动恢复」：自动重试用尽的记录不会再被批处理挑中，
+    必须人工放行。不带 ids 时恢复全部终态失败项。"""
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        res = await store.restore_videos(session, payload.ids or None)
+        if res.get("restored"):
+            _schedule_batch(limit=min(int(res["restored"]), 50))
+        return res
+    finally:
+        await session.close()
+        await engine.dispose()
+
+
 @router.get("/{video_id}/logs")
 async def video_logs(video_id: int, limit: int = Query(200, ge=1, le=1000)):
     """某条转储的过程日志（下载/归一化/上传/完成/失败/终止）。"""

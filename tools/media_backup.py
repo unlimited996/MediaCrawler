@@ -51,9 +51,49 @@ SEED_S3_CONFIG: Dict[str, str] = {
 
 #: 远端直取的体积上限（视频偏大，给 300MB）
 _MAX_REMOTE_BYTES = 300 * 1024 * 1024
-#: 单批处理数量 / 批内并发
-_BATCH_LIMIT = 100
-_BATCH_CONCURRENCY = 8
+#: 单批处理数量 / 批内并发（环境变量可调；每次取用时读，改配置重启即生效）
+#: 之前写死 100/8，实测吞吐被"必然失败的直连超时"吃掉，调参只能改代码。
+BATCH_LIMIT_ENV = "MEDIA_BACKUP_BATCH_LIMIT"
+BATCH_CONCURRENCY_ENV = "MEDIA_BACKUP_CONCURRENCY"
+#: 队列调度顺序：newest=新图优先（默认），oldest=老积压优先
+BATCH_ORDER_ENV = "MEDIA_BACKUP_ORDER"
+_DEFAULT_BATCH_LIMIT = 100
+_DEFAULT_BATCH_CONCURRENCY = 8
+
+
+def batch_params() -> Tuple[int, int]:
+    """(每批条数, 批内并发)，从环境变量读，非法值回退默认。"""
+    def _int(name: str, default: int) -> int:
+        raw = (os.getenv(name) or "").strip()
+        try:
+            val = int(raw)
+        except (TypeError, ValueError):
+            return default
+        return val if val > 0 else default
+
+    return (_int(BATCH_LIMIT_ENV, _DEFAULT_BATCH_LIMIT),
+            _int(BATCH_CONCURRENCY_ENV, _DEFAULT_BATCH_CONCURRENCY))
+
+
+def batch_order() -> str:
+    """调度顺序：newest（默认）/ oldest。"""
+    raw = (os.getenv(BATCH_ORDER_ENV) or "").strip().lower()
+    return "oldest" if raw == "oldest" else "newest"
+
+
+def order_columns():
+    """返回 `_due_rows` 的排序表达式。
+
+    新图优先（默认）：按「最近一次动静」倒序 —— `COALESCE(last_attempt_at, created_at)`。
+    这样**刚入库的图**和**刚失败要重试的项**都排在前面，老积压（多半是死链）
+    沉到尾部，不会把新图饿死；纯按 created_at 倒序会让重试项永远排不上。
+    """
+    from sqlalchemy import func
+
+    if batch_order() == "oldest":
+        return (MediaBackup.id.asc(),)
+    return (func.coalesce(MediaBackup.last_attempt_at,
+                          MediaBackup.created_at).desc(),)
 #: 退避基数（秒）：60 × 2^retry_count
 _RETRY_BACKOFF_SEC = 60
 
@@ -750,18 +790,22 @@ async def _due_rows(session, limit: int):
          .where(MediaBackup.status.in_(("pending", "uploading")))
          .where((MediaBackup.next_retry_at.is_(None))
                 | (MediaBackup.next_retry_at <= now))
-         .order_by(MediaBackup.id.asc()).limit(limit))
+         .order_by(*order_columns()).limit(limit))
     return (await session.execute(q)).scalars().all()
 
 
-async def run_backup_batch(limit: int = _BATCH_LIMIT,
-                           concurrency: int = _BATCH_CONCURRENCY) -> Dict[str, int]:
+async def run_backup_batch(limit: Optional[int] = None,
+                           concurrency: Optional[int] = None) -> Dict[str, int]:
     """跑一批备份（定时循环与手动触发共用，锁互斥）。
 
     自管 session（与 story.py 的 _session 同模式）。每条目在独立 session 里
     按 id 重取后再处理——ORM 对象不能跨 session 改，否则提交直接被回滚，
     状态会永远停在 pending（实测踩坑）。
     """
+    if limit is None or concurrency is None:
+        _limit, _conc = batch_params()
+        limit = _limit if limit is None else limit
+        concurrency = _conc if concurrency is None else concurrency
     async with _RUN_LOCK:
         from config.db_config import resolve_config_db_type
         from database.db_session import get_async_engine
