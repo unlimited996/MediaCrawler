@@ -90,6 +90,8 @@ export interface T66yCdpVideo {
   source_url: string
   /** S3 播放地址（后端 /videos/{id}/stream，307 到预签名 URL）；未转储为 null */
   object_url?: string | null
+  /** 封面（转储时抽帧生成，/videos/{id}/cover）；老数据或未转储为 null */
+  cover_url?: string | null
   /** none=未登记 / pending / uploading / uploaded / failed */
   status: 'none' | 'pending' | 'uploading' | 'uploaded' | 'failed' | string
   id?: number | null

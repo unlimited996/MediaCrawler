@@ -5,6 +5,29 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 新增：视频封面（转储时抽帧），补齐 t66y 无封面的缺口
+
+现象：t66y 已转储的视频只有灰底 + 胶片图标，而小红书能显示封面。
+原因：小红书的封面来自**笔记自己的配图**（`PlatformDetail` 把 story 图当
+`coverCandidates` 传给 `VideoAttachment`）；草榴帖子没有可复用的配图，
+后端也**没有封面字段**，所以只能占位。
+
+做法：
+- 转储成功、上传完成后，用 ffmpeg 抽**第 1 秒**一帧 → 缩放到宽 640 的 JPEG
+  （通常 20~60KB）→ 上传到视频同目录的 `xxx-cover.jpg`，写进 `ext.cover_key`；
+  抽帧/上传失败只记日志，**绝不影响"视频已转储"这个结论**；
+- `video_fields` 暴露 `cover_key`；路由新增 `GET /videos/{id}/cover`
+  （307 到预签名 URL，Cache-Control 1 天，因为同一视频的封面不会变）；
+- 前端 `T66yVideo`：未播放时用封面当卡片底图（替代灰底+图标），播放时作
+  `<video poster>`；
+- 存量补封面：`tools/video_covers.py`，从 S3 取回已转储对象 → 抽帧 → 上传
+  → 写回 `cover_key`，**不重新下载源站**。必须在**容器内**执行
+  （本机没有 `mc-data` 的 Fernet 密钥，解不出 S3 secret，会报 Invalid signature）。
+
+测试：`tests/test_video_cover.py`（5 项：封面键命名、ffmpeg 缺失/源缺失时安静
+失败、字段序列化带 cover_key）；全量 146 passed。
+
+
 ## [2026-12-12] 变更：备份吞吐可调 + 新图优先 + 失败终态隔离与恢复 + 视频并发 3
 
 四项落地（此前都是写死或过于保守）：

@@ -75,6 +75,8 @@ export function T66yVideo({
           autoPlay
           playsInline
           preload="metadata"
+          // 封面来自转储时的抽帧（/videos/{id}/cover）；没有就保持黑底
+          poster={video.cover_url || undefined}
           src={playSrc}
           className="max-h-[520px] w-full bg-black"
           onError={() => {
@@ -99,9 +101,18 @@ export function T66yVideo({
 
   return (
     <div className={`relative w-full overflow-hidden rounded-lg bg-black ${className}`}>
-      <div className="flex min-h-[200px] w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-900">
-        <Film className="h-10 w-10 text-white/30" />
-      </div>
+      {video.cover_url ? (
+        <img
+          src={video.cover_url}
+          alt=""
+          loading="lazy"
+          className="max-h-[520px] w-full object-cover"
+        />
+      ) : (
+        <div className="flex min-h-[200px] w-full items-center justify-center bg-gradient-to-br from-slate-800 to-slate-900">
+          <Film className="h-10 w-10 text-white/30" />
+        </div>
+      )}
 
       <button
         type="button"

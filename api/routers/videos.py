@@ -70,6 +70,9 @@ def _out(row: VideoAsset, content: Optional[Dict[str, Any]] = None) -> Dict[str,
     data = store.video_fields(row)
     data["object_url"] = (library_api(f"videos/{row.id}/stream")
                           if row.object_key else None)
+    # 封面：转储时抽帧上传，前端当 poster / 列表缩略图用
+    data["cover_url"] = (library_api(f"videos/{row.id}/cover")
+                         if data.get("cover_key") else None)
     # 「耗时」= 本次处理耗时；deferred/pending 还没开始，返回 None（界面显示 "-"）。
     # 旧实现用 created_at → now，导致待备份项的数字随刷新一直增长。
     elapsed = store.elapsed_seconds(row)
@@ -463,6 +466,54 @@ async def delete_video(video_id: int):
 
 # 预签名分流逻辑已抽到公共模块（图片代理共用）
 from api.lib.s3_presign import presign_settings_for  # noqa: E402
+
+@router.get("/{video_id}/cover")
+async def video_cover(video_id: int, request: Request):
+    """视频封面（转储时抽帧生成的 JPEG）。
+
+    与 `/stream` 同样用 307 让浏览器直连 S3（避免容器回源被 NAT 回流卡住），
+    但**没有 Range 需求**、体积只有几十 KB，因此不做过多的兜底分支：
+    签名失败时直接 404，前端会退化成"无封面"的灰底占位。
+    """
+    engine, session = await _session()
+    if session is None:
+        raise HTTPException(status_code=503, detail="配置库不可用")
+    try:
+        row = (await session.execute(
+            select(VideoAsset).where(VideoAsset.id == video_id)
+        )).scalar_one_or_none()
+        cover_key = ((row.ext or {}).get("cover_key") if row is not None else None)
+        if row is None or not cover_key:
+            raise HTTPException(status_code=404, detail="该视频没有封面")
+        try:
+            settings, _ = await store.video_settings(session, bucket=row.bucket)
+            from tools.s3_client import get_client
+
+            sign_settings = settings
+            try:
+                internal_settings, _ = await store.video_settings(
+                    session, bucket=row.bucket, internal=True)
+                sign_settings = presign_settings_for(
+                    request, settings, internal_settings)
+            except Exception:
+                pass
+            client = await get_client(sign_settings)
+            url = await asyncio.to_thread(
+                lambda: client.generate_presigned_url(
+                    "get_object",
+                    Params={"Bucket": sign_settings.bucket, "Key": cover_key},
+                    ExpiresIn=3600,
+                )
+            )
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"封面签名失败：{e}") from e
+        # 封面内容不会变（同一个视频的同一帧），可以放心缓存
+        return RedirectResponse(url=url, status_code=307,
+                                headers={"Cache-Control": "public, max-age=86400"})
+    finally:
+        await session.close()
+        await engine.dispose()
+
 
 @router.get("/{video_id}/stream")
 async def stream_video(video_id: int, request: Request):

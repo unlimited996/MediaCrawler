@@ -438,6 +438,43 @@ def _reusable_stage(row) -> Optional[Path]:
     return None
 
 
+def cover_key_for(object_key: str) -> str:
+    """封面对象键：与视频同目录、同名加 `-cover.jpg`。
+
+    `videos/t66y/123/abc.mp4` → `videos/t66y/123/abc-cover.jpg`
+    （放同目录便于按前缀清理，也避免不同视频的封面撞名）。
+    """
+    key = str(object_key or "")
+    if key.lower().endswith(".mp4"):
+        return key[:-4] + "-cover.jpg"
+    return key + "-cover.jpg"
+
+
+async def _extract_cover(video: Path, out: Path, at: float = 1.0) -> bool:
+    """从视频里抽一帧做封面（转储成功后顺带生成，失败不影响转储）。
+
+    为什么要封面：草榴帖子的视频没有可复用的配图，列表/播放器一直是灰底
+    + 胶片图标；小红书能显示封面是因为它本来就有笔记配图。
+    """
+    from media_downloader.ffmpeg import ffmpeg_path
+
+    exe = ffmpeg_path()
+    if not exe:
+        return False
+    args = [exe, "-hide_banner", "-loglevel", "error", "-y",
+            "-ss", str(at), "-i", str(video), "-frames:v", "1",
+            # 宽 640 够做缩略图，体积通常 20~60KB
+            "-vf", "scale=640:-2", "-q:v", "4", str(out)]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(proc.wait(), timeout=60)
+        return proc.returncode == 0 and out.exists() and out.stat().st_size > 512
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _stage_dir(row_id: int) -> Path:
     """下载产物的暂存目录（跨重试复用；放在挂载卷里，容器重启也不丢）。"""
     base = Path(os.getenv("VIDEO_STAGE_DIR", "") or (Path("data") / "video_stage"))
@@ -563,6 +600,22 @@ async def archive_video(session, row: VideoAsset, settings,
                             "[video_store] #%s 上传失败，%ss 后重试：%s",
                             row.id, delay, str(e)[:150])
                         await asyncio.sleep(delay)
+                # 封面：抽第 1 秒的一帧，单独上传成 -cover.jpg。
+                # 失败只记日志，绝不影响"视频已转储"这个结论。
+                cover_key = ""
+                try:
+                    cover_path = out.parent / "cover.jpg"
+                    if await _extract_cover(out, cover_path):
+                        cover_key = cover_key_for(key)
+                        await upload_file(upload_settings, str(cover_path),
+                                          cover_key, "image/jpeg")
+                        log_event(row.id, f"封面已生成：{cover_key}")
+                except Exception as e:  # noqa: BLE001
+                    cover_key = ""
+                    utils.logger.warning(
+                        "[video_store] #%s 封面生成失败（不影响转储）：%s",
+                        row.id, str(e)[:150])
+
                 log_event(row.id, f"上传完成，耗时 {time.monotonic() - upload_t0:.1f}s"
                                   + ("（公网）" if upload_settings.endpoint == settings.endpoint
                                      else "（内网）"))
@@ -584,6 +637,8 @@ async def archive_video(session, row: VideoAsset, settings,
                 row.last_attempt_at = _now()
                 ext = dict(row.ext or {})
                 ext["source_kind"] = info.get("source_kind", "file")
+                if cover_key:
+                    ext["cover_key"] = cover_key
                 ext["transcoded"] = bool(info.get("transcoded"))
                 if via_proxy:
                     # 靠代理救回来的那次留痕，方便事后判断出口是否该常开
@@ -1125,6 +1180,8 @@ def video_fields(row: VideoAsset) -> Dict[str, Any]:
         "platform": row.platform,
         "source_url": row.source_url,
         "object_key": row.object_key,
+        # 封面对象键（转储时抽帧上传；老数据可能为空）
+        "cover_key": (row.ext or {}).get("cover_key"),
         "bucket": row.bucket,
         "status": row.status,
         "mime_type": row.mime_type,

@@ -659,6 +659,8 @@ export interface VideoAssetRow {
   codec_a: string | null
   duration_sec: number | null
   object_url: string | null
+  /** 视频封面（转储时抽帧上传） */
+  cover_url?: string | null
   last_error: string | null
   /** 自动重试次数 / 上限（到顶转「需人工处理」） */
   retry_count?: number
