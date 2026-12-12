@@ -20,6 +20,11 @@ REGISTRY="${REGISTRY:-ccr.ccs.tencentyun.com}"
 NAMESPACE="${TENCENT_NAMESPACE:-unlimited996}"
 PUSH="${PUSH:-1}"
 TAG="${TAG:-}"
+# 未显式指定 TAG 时读仓库根的 VERSION（发版只改这一个文件），
+# 让每次构建都能同时产出 latest + 版本号两个标签，便于回溯"线上跑的是哪一版"。
+if [ -z "${TAG}" ] && [ -f VERSION ]; then
+    TAG="$(tr -d '[:space:]' < VERSION)"
+fi
 COMPOSE_FILE="docker-compose.split.yml"
 
 CRAWLER="${REGISTRY}/${NAMESPACE}/mediacrawler-crawler"
@@ -48,8 +53,8 @@ echo "${TENCENT_REGISTRY_PASSWORD}" | docker login "${REGISTRY}" \
     --username "${TENCENT_REGISTRY_USERNAME}" --password-stdin
 
 for img in "${CRAWLER}" "${LIBRARY}"; do
-    # 只推 latest：部署侧 compose 全部写死 :latest，额外的 sha 标签会在
-    # CCR 控制台和 latest 并列显示，容易被误认为跑的不是最新版。
+    # latest 给 compose 用（部署侧默认 IMAGE_TAG=latest）；TAG（来自 VERSION）
+    # 用于回溯与灰度，两者指向同一镜像层。
     echo "==> push ${img}:latest"
     docker push "${img}:latest"
     if [ -n "${TAG}" ]; then

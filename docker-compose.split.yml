@@ -129,8 +129,10 @@ services:
       # 协议写对才有用：Privoxy 是 http://，SOCKS5 才写 socks5://
       # （socks 需要 socksio，镜像已装；ffmpeg 不支持 socks，另见 FETCH_PROXY_HTTP）
       FETCH_PROXY: ${FETCH_PROXY:-socks5://192.168.10.38:11111}
-      # 可选：socks 场景下给 ffmpeg 用的同机 HTTP 端口（HTTP 代理部署留空即可）
-      FETCH_PROXY_HTTP: ${FETCH_PROXY_HTTP:-}
+      # ffmpeg 只认 HTTP 代理（-http_proxy 仅实现 CONNECT），socks 地址直接
+      # 丢给它只会白等超时。默认指向下面的 socks2http sidecar；若外部已有
+      # Privoxy 等 HTTP 入口，在 .env 里覆盖成那个地址即可。
+      FETCH_PROXY_HTTP: ${FETCH_PROXY_HTTP:-http://socks2http:8118}
     # 主机有核显（Intel/AMD）时取消下面两行注释，把 /dev/dri 透传给容器，
     # ffmpeg 会自动改用 h264_vaapi 硬件编码（CPU 占用可从 4 核降到 1 核以内）。
     # devices:
@@ -149,3 +151,40 @@ services:
       timeout: 5s
       retries: 5
       start_period: 60s
+
+  # ===========================================================================
+  # SOCKS5 → HTTP 桥（专供 ffmpeg）
+  #
+  # 为什么要它：ffmpeg 的 HTTP 协议只实现 CONNECT，不认 SOCKS；而出口是
+  # awg-socks5-router 提供的 socks5://192.168.10.38:11111。链路：
+  #     ffmpeg --http_proxy--> socks2http --socks5--> awg-socks5-router --> 目标
+  #
+  # 为什么不用现成镜像：部署环境走镜像白名单，实测 ginuerzh/gost、
+  # vimagick/privoxy、dockurr/privoxy 全部拉取被拒，所以复用应用镜像里的
+  # tools/socks2http.py（纯标准库，零新增依赖）。
+  #
+  # 只在 compose 内网监听，不映射端口，不对宿主机暴露。
+  # ===========================================================================
+  socks2http:
+    image: ${IMAGE_CRAWLER:-ccr.ccs.tencentyun.com/${TENCENT_NAMESPACE:-unlimited996}/mediacrawler-crawler:${IMAGE_TAG:-latest}}
+    container_name: ${SOCKS2HTTP_NAME:-mediacrawler-socks2http}
+    # 上游不可用时快速失败退出，最多重试 3 次（避免 restart: always 死循环刷日志）
+    restart: on-failure:3
+    command:
+      - "python"
+      - "-m"
+      - "tools.socks2http"
+      - "--listen"
+      - "0.0.0.0:8118"
+    environment:
+      TZ: Asia/Shanghai
+      # 上游 SOCKS5；与 crawler/library 用的是同一个变量，改一处全链路一致
+      FETCH_PROXY: ${FETCH_PROXY:-socks5://192.168.10.38:11111}
+      SOCKS2HTTP_VERBOSE: ${SOCKS2HTTP_VERBOSE:-}
+    healthcheck:
+      # 端口能连上即视为就绪（纯 TCP，不做协议探测，避免误判）
+      test: ["CMD-SHELL", "python -c \"import socket,sys; s=socket.create_connection(('127.0.0.1',8118),2); s.close()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

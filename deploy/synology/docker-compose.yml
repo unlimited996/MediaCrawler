@@ -127,6 +127,8 @@ services:
       T66Y_IMAGE_FETCH_PROXY: ${T66Y_IMAGE_FETCH_PROXY:-}
       # 通用取媒体代理（图片/视频直连失败时的统一退路，本机即 OpenVPN 出口）
       FETCH_PROXY: ${FETCH_PROXY:-socks5://192.168.10.38:11111}
+      # ffmpeg 只认 HTTP 代理，默认指向下面的 socks2http sidecar
+      FETCH_PROXY_HTTP: ${FETCH_PROXY_HTTP:-http://socks2http:8118}
       # ---- 服务互联 ----
       NACOS_ENABLED: "0"
       # Nacos 就在本机内网；当前 NACOS_ENABLED=0 走静态互联、不产生连接，
@@ -182,6 +184,27 @@ services:
 # 想在 File Station 里直接看文件，就改成 bind mount，但**必须先建目录**：
 #   mkdir -p /volume1/docker/crawler/{logs,data,browser_data}
 # 然后把上面的 mc-logs 换回 ./logs（另外两个同理）。
+  # ---------------------------------------------------------------------------
+  # SOCKS5 → HTTP 桥（专供 ffmpeg；ffmpeg 只认 HTTP 代理，不认 SOCKS）
+  # 复用 crawler 镜像里的 tools/socks2http.py（纯标准库，无新增镜像依赖）
+  # ---------------------------------------------------------------------------
+  socks2http:
+    image: ccr.ccs.tencentyun.com/unlimited996/mediacrawler-crawler:latest
+    container_name: mediacrawler-socks2http
+    restart: on-failure:3
+    command: ["python", "-m", "tools.socks2http", "--listen", "0.0.0.0:8118"]
+    environment:
+      TZ: Asia/Shanghai
+      FETCH_PROXY: ${FETCH_PROXY:-socks5://192.168.10.38:11111}
+      SOCKS2HTTP_VERBOSE: ${SOCKS2HTTP_VERBOSE:-}
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import socket; s=socket.create_connection(('127.0.0.1',8118),2); s.close()\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+
 volumes:
   mc-logs:
   mc-data:

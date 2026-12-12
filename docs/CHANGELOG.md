@@ -5,6 +5,40 @@
 
 格式参考 Keep a Changelog：`新增 / 变更 / 修复` 三类。
 
+## [2026-12-12] 新增：SOCKS5→HTTP 桥（方案 A），让 ffmpeg 能走 socks 出口
+
+背景：ffmpeg 的 HTTP 协议只实现 CONNECT，不认 SOCKS；出口是
+`awg-socks5-router` 提供的 `socks5://192.168.10.38:11111`，于是 HLS 转码
+只能直连（被墙源必然失败）。`FETCH_PROXY_HTTP` 这个开关一直空着。
+
+新增 `tools/socks2http.py`（纯标准库，约 400 行）：
+- 支持 `CONNECT host:port`（https 分片）与 absolute-form `GET http://…`
+  （http 源，自动改写为 origin-form）；
+- SOCKS5 客户端支持无认证与用户名口令，域名/IPv4/IPv6 三种地址类型；
+- 失败语义：请求非法 → 400，上游不可达/拒绝 → 502，请求头 >64KB → 400。
+
+**为什么自己实现而不是用 gost/privoxy 镜像**：部署环境走镜像白名单，
+实测 `ginuerzh/gost`、`vimagick/privoxy`、`dockurr/privoxy` 全部拉取被拒
+（not in the allowlist）。复用应用镜像零新增依赖。
+
+编排：
+- `docker-compose.split.yml` / `deploy/synology/docker-compose.yml` 新增
+  `socks2http` sidecar（只监听内网 8118，不映射宿主端口）；
+- library 的 `FETCH_PROXY_HTTP` 默认值改为 `http://socks2http:8118`
+  （ffmpeg 的 `-http_proxy` 由 `fetch_proxy.ffmpeg_proxy()` 取这个值）。
+
+版本与标签：
+- 新增仓库根 `VERSION`（当前 `2026.12.12-1`），`deploy/build-push.sh`
+  在未显式指定 `TAG` 时自动读它，一次构建同时产出 `latest` + 版本号两个标签。
+
+测试（`tests/test_socks2http.py` 38 项 + `tests/test_socks_bridge_wiring.py` 9 项）：
+解析/编码、CONNECT 隧道、absolute-form 改写、上游拒绝→502、认证被拒→502、
+请求头超限→400、编排必须带 sidecar 且 library 指向它、`_transcode_hls_url`
+确实把 `-http_proxy` 与环境变量传给 ffmpeg。
+真实链路验证：直连 `image.acg.lol` 000 → 经桥 200；`http://23img.com/`
+经桥 301（absolute-form 生效）。
+
+
 ## [2026-12-12] 修复：全库代理协议错配（`http://` 指向 SOCKS5 端口）
 
 承接上一条：`FETCH_PROXY=http://192.168.10.38:11111` 而该端口实际是 SOCKS5，

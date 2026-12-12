@@ -2,3 +2,4 @@
 -r requirements.txt
 pytest>=7.4.0
 pytest-asyncio>=0.21.0
+pyyaml>=6.0  # 编排配置回归测试
