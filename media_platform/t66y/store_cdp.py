@@ -749,13 +749,25 @@ class T66yCdpStore:
         # 详情页要「视频在原位置显示」：按正文顺序切块（文本 / 图片 / 视频）。
         # 只在详情接口算，列表接口不算 —— 一页 20 条正文各解析一次没必要。
         try:
-            from .parser import split_blocks
+            from .parser import reconcile_blocks, split_blocks
 
-            raw = row.raw_json if isinstance(row.raw_json, dict) else {}
+            meta = row.raw_json if isinstance(row.raw_json, dict) else {}
+            dead = meta.get("video_dead") or []
             data["content_blocks"] = split_blocks(
-                row.content_html or "", row.source_url or "",
-                drop_videos=raw.get("video_dead") or [])
-        except Exception:  # noqa: BLE001
+                row.content_html or "", row.source_url or "", drop_videos=dead)
+            # 一致性兜底：链接在 video_urls 里、但正文 HTML 里没有对应标签
+            # （例如直链只出现在 onclick 属性里）→ 补一个视频块，
+            # 避免"备份列表有、帖子里没有"。
+            data["content_blocks"] = reconcile_blocks(
+                data["content_blocks"], data.get("video_urls") or [], dead)
+        except Exception as e:  # noqa: BLE001
+            # 切块失败不能拖垮详情接口，但要留痕（此前被静默吞掉过）
+            try:
+                from tools import utils
+
+                utils.logger.warning("[t66y] 正文切块失败 id=%s：%s", item_id, e)
+            except Exception:
+                pass
             data["content_blocks"] = []
         return data
 
@@ -911,13 +923,19 @@ class T66yCdpStore:
 
         # ---- 视频 ----
         # video_urls 是**原站直链**（正文里 `<video src=...>` 抽出来的）。
-        # 存量 13 万条在加列前入库，字段为空 —— 这里就地解析 content_html 兜底，
-        # 不必等回填工具跑完才能看到视频。
-        origin_videos = [u for u in (r.video_urls or []) if u]
-        if not origin_videos and r.content_html:
-            try:
-                from .parser import extract_videos
+        # 存量 13 万条在加列前入库，字段为空 —— 这里就地解析 content_html 兜底。
+        #
+        # ⚠️ 但**巡检过的帖子不能回退**：`raw_json.video_dead` 记录了已判定
+        #    不可访问、并从 video_urls 里删掉的地址；若无条件回退解析，
+        #    死链会被重新捞回来（列表里又出现、帖子里却没有块，两边打架）。
+        from .parser import extract_videos, video_key
 
+        raw_meta = r.raw_json if isinstance(r.raw_json, dict) else {}
+        dead_keys = {video_key(u) for u in (raw_meta.get("video_dead") or []) if u}
+        origin_videos = [u for u in (r.video_urls or [])
+                         if u and video_key(u) not in dead_keys]
+        if not origin_videos and not dead_keys and r.content_html:
+            try:
                 origin_videos = extract_videos(r.content_html)
             except Exception:  # noqa: BLE001
                 origin_videos = []

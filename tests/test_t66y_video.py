@@ -7,7 +7,8 @@
 「您的浏览器不支持 video 标签」。
 """
 from media_platform.t66y.parser import (
-    _clean_body_text, extract_videos, split_blocks, strip_video_fallback,
+    _clean_body_text, extract_videos, reconcile_blocks, split_blocks,
+    strip_video_fallback,
 )
 
 SAMPLE = (
@@ -145,3 +146,44 @@ def test_split_blocks_drop_does_not_touch_external():
     blocks = split_blocks(GATE_THIRD_PARTY,
                           drop_videos=["https://she1919.com/video/abc.html"])
     assert [b["type"] for b in blocks] == ["external"]
+
+
+# ---------------------------------------------------------------------------
+# 块与链接的一致性对齐（巡检删链接后，正文不能还留着块）
+# ---------------------------------------------------------------------------
+
+def test_reconcile_appends_missing_blocks():
+    """直链只写在 onclick、正文没有对应标签时，补一个视频块。"""
+    blocks = [{"type": "text", "text": "说明"}]
+    out = reconcile_blocks(blocks, ["https://a.com/v.mp4"], dead=["https://a.com/x.mp4"])
+    assert [b["type"] for b in out] == ["text", "video"]
+    assert out[1]["url"] == "https://a.com/v.mp4"
+
+
+def test_reconcile_drops_blocks_not_in_video_urls():
+    """巡检过的帖子：正文里还留着、但链接已删的块要去掉（反向对齐）。"""
+    blocks = [{"type": "video", "url": "https://a.com/dead.mp4"},
+              {"type": "video", "url": "https://a.com/alive.mp4"}]
+    out = reconcile_blocks(blocks, ["https://a.com/alive.mp4"],
+                           dead=["https://a.com/dead.mp4"])
+    assert [b["url"] for b in out] == ["https://a.com/alive.mp4"]
+
+
+def test_reconcile_keeps_external_blocks():
+    blocks = [{"type": "external", "url": "https://s/v.html", "host": "s"}]
+    out = reconcile_blocks(blocks, [], dead=["https://a.com/x.mp4"])
+    assert [b["type"] for b in out] == ["external"]
+
+
+def test_reconcile_without_dead_does_not_drop():
+    """没巡检过的老帖子不做反向裁剪，避免误删（此时 video_urls 可能不全）。"""
+    blocks = [{"type": "video", "url": "https://a.com/v.mp4"}]
+    out = reconcile_blocks(blocks, [], dead=None)
+    assert [b["url"] for b in out] == ["https://a.com/v.mp4"]
+
+
+def test_reconcile_dedupes_by_fragment():
+    blocks = [{"type": "video", "url": "https://a.com/v.mp4"}]
+    out = reconcile_blocks(blocks, ["https://a.com/v.mp4#iframeload"],
+                           dead=["https://a.com/x.mp4"])
+    assert len(out) == 1

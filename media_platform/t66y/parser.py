@@ -952,3 +952,26 @@ def split_blocks(fragment: str, base_url: str = "",
 
     _flush_text(fragment[cursor:])
     return blocks
+
+
+def reconcile_blocks(blocks: List[Dict[str, Any]], video_urls: Iterable[str],
+                     dead: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+    """让正文的视频块与 `video_urls` **严格对齐**。
+
+    两个方向都要管：
+      * 链接有、正文没标签（直链只写在 onclick 里）→ 补一个块；
+      * 正文还留着、但链接已被巡检删掉（`dead` 非空即"巡检过"）→ 去掉该块。
+    这样「视频备份列表」和「帖子正文」不会一边有一边没有。
+    """
+    out = list(blocks or [])
+    dead_keys = {video_key(u) for u in (dead or []) if u}
+    keep = {video_key(u) for u in (video_urls or []) if u}
+    if dead_keys:
+        out = [b for b in out
+               if b.get("type") != "video" or video_key(b["url"]) in keep]
+    shown = {video_key(b["url"]) for b in out if b.get("type") == "video"}
+    for url in (video_urls or []):
+        if url and video_key(url) not in shown:
+            out.append({"type": "video", "url": url})
+            shown.add(video_key(url))
+    return out
